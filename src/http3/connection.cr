@@ -11,38 +11,103 @@ require "./stream"
 require "./stream_protocol"
 
 module HTTP3
-  # HTTP/3 Connection
+  # HTTP/3 Connection (RFC 9114 Section 3).
   #
-  # Manages an HTTP/3 connection over a QUIC session.
-  # Handles control streams, QPACK encoder/decoder streams, and request streams.
+  # Manages an HTTP/3 connection over a `QUIC::Session` (or `SessionProtocol`
+  # test double), including the unidirectional control stream, QPACK encoder
+  # and decoder streams, bidirectional request/response streams, RFC 9218
+  # priority scheduling, RFC 9114 server push, RFC 9220 Extended CONNECT,
+  # RFC 9297 HTTP/3 datagrams, and WebTransport session routing.
   #
-  # RFC 9114 Section 3: Connection Setup
+  # ```
+  # conn = HTTP3::Connection.new(quic_session, HTTP3::Connection::Role::Client)
+  # conn.start_streams!
+  # stream = conn.send_request("GET", "/", HTTP::Headers{":authority" => "example.com"})
+  # headers = stream.read_headers
+  # ```
   class Connection
+    # Structured logger for HTTP/3 connection events.
+    #
+    # ```
+    # HTTP3::Connection::Log.debug { "Connection initialized" }
+    # ```
     Log = ::Log.for(self)
 
-    # Type alias for stream types - supports both mock and real QUIC streams
+    # Union type for underlying QUIC streams accepted by `Connection`,
+    # supporting both production `QUIC::Stream` and `StreamProtocol` test doubles.
+    #
+    # ```
+    # stream : HTTP3::Connection::AnyStream = quic_stream
+    # ```
     alias AnyStream = StreamProtocol | QUIC::Stream
 
+    # Endpoint role for an `HTTP3::Connection` (`Client` or `Server`).
+    #
+    # ```
+    # role = HTTP3::Connection::Role::Server
+    # ```
     enum Role
+      # Client endpoint initiating HTTP/3 requests.
       Client
+
+      # Server endpoint accepting and serving HTTP/3 requests.
       Server
     end
 
-    # QUIC session - accepts both SessionProtocol (for testing) and QUIC::Session (for production)
-    # Uses duck typing to work with any object that responds to open_stream, close, etc.
+    # The underlying QUIC session (`QUIC::Session` or `SessionProtocol`).
+    #
+    # ```
+    # conn.quic_session
+    # ```
     getter quic_session : SessionProtocol | QUIC::Session
+
+    # Whether this connection operates as `Role::Client` or `Role::Server`.
+    #
+    # ```
+    # conn.role # => HTTP3::Connection::Role::Client
+    # ```
     getter role : Role
+
+    # The QPACK header encoder for outgoing field sections (RFC 9204).
+    #
+    # ```
+    # conn.qpack_encoder
+    # ```
     getter qpack_encoder : QPACK::Encoder
+
+    # The QPACK header decoder for incoming field sections (RFC 9204).
+    #
+    # ```
+    # conn.qpack_decoder
+    # ```
     getter qpack_decoder : QPACK::Decoder
+
+    # Map of active HTTP/3 request streams keyed by QUIC stream ID.
+    #
+    # ```
+    # conn.streams.size # => 0
+    # ```
     getter streams : Hash(UInt64, Stream)
 
-    # Stream scheduler for priority-based scheduling (RFC 9218)
+    # Priority-based stream scheduler (RFC 9218).
+    #
+    # ```
+    # conn.scheduler.empty? # => true
+    # ```
     getter scheduler : Scheduler
 
-    # Server push manager for automatic resource pushing
+    # Automatic server push manager (RFC 9114 Section 4.6).
+    #
+    # ```
+    # conn.push_manager.register_push("/", ["/style.css"])
+    # ```
     getter push_manager : ServerPushManager
 
-    # Extended CONNECT handler for WebSocket and WebTransport
+    # Extended CONNECT protocol dispatcher (RFC 9220).
+    #
+    # ```
+    # conn.extended_connect_handler
+    # ```
     getter extended_connect_handler : ExtendedConnectHandler
 
     # Control stream (unidirectional, one per direction)
@@ -71,7 +136,11 @@ module HTTP3
     # Track received GOAWAY stream IDs (RFC 9114 Section 5.2)
     @received_goaway_stream_id : UInt64? = nil
 
-    # Our settings
+    # Local HTTP/3 settings advertised to the peer in our `SETTINGS` frame.
+    #
+    # ```
+    # conn.settings.qpack_max_table_capacity # => 4096_u64
+    # ```
     getter settings : SettingsFrame::Settings
 
     # Active WebTransport sessions keyed by CONNECT stream ID (draft-ietf-webtrans-http3)
@@ -103,6 +172,16 @@ module HTTP3
     # Track if connection is closing to prevent multiple close calls
     @closing : Bool = false
 
+    # Creates a new `HTTP3::Connection` over `quic_session` with the given `role`,
+    # optional server request `handler`, and optional local `settings`.
+    #
+    # If `quic_session.handshake_completed?` is already `true`, the control and
+    # QPACK unidirectional streams are opened immediately; otherwise call
+    # `#start_streams!` once the QUIC handshake finishes.
+    #
+    # ```
+    # conn = HTTP3::Connection.new(quic_session, HTTP3::Connection::Role::Server, handler: handler)
+    # ```
     def initialize(@quic_session, @role : Role, @handler : (HTTP::Server::Context ->)? = nil, settings : SettingsFrame::Settings? = nil)
       # RFC 9204 Section 5: SETTINGS_QPACK_MAX_TABLE_CAPACITY defaults to 0 until peer advertises non-zero capacity
       @qpack_encoder = QPACK::Encoder.new(max_table_size: 0)
@@ -131,7 +210,14 @@ module HTTP3
       Log.debug { "Control streams initialized" }
     end
 
-    # Ensure HTTP/3 streams are initialized (public entry point after handshake)
+    # Opens the local HTTP/3 control stream and QPACK encoder/decoder streams
+    # and transmits the initial `SETTINGS` frame. Safe to call after the QUIC
+    # handshake completes (idempotent).
+    #
+    # ```
+    # quic_session.wait_for_handshake
+    # conn.start_streams!
+    # ```
     def start_streams! : Nil
       ensure_streams_initialized
     end
@@ -238,7 +324,13 @@ module HTTP3
       end
     end
 
-    # Handle a new QUIC stream opened by peer
+    # Dispatches a newly opened peer QUIC stream to the appropriate HTTP/3
+    # handler (request stream, control stream, QPACK encoder/decoder stream,
+    # push stream, or WebTransport stream).
+    #
+    # ```
+    # conn.handle_stream(quic_stream)
+    # ```
     def handle_stream(quic_stream : AnyStream)
       Log.debug { "handle_stream called for stream #{quic_stream.id}" }
 
@@ -413,13 +505,13 @@ module HTTP3
       end
     end
 
-    # Close the connection gracefully with GOAWAY
+    # Initiates a graceful HTTP/3 connection shutdown by sending a `GOAWAY`
+    # frame with `last_stream_id`, waiting up to `drain_timeout` for in-flight
+    # requests, and closing the underlying QUIC session.
     #
-    # Sends GOAWAY frame, waits for drain period, then closes QUIC session
-    #
-    # @param error_code HTTP/3 error code (default: NO_ERROR)
-    # @param last_stream_id ID of last stream to be accepted (default: 0)
-    # @param drain_timeout Time to wait for in-flight requests to complete
+    # ```
+    # conn.shutdown_gracefully(HTTP3::Error::NO_ERROR, last_stream_id: 4_u64, drain_timeout: 2.seconds)
+    # ```
     def shutdown_gracefully(error_code : Error | UInt64 = 0_u64, last_stream_id : UInt64 = 0_u64, drain_timeout : Time::Span = 5.seconds)
       # Convert error code to UInt64
       error_value = error_code.is_a?(Error) ? error_code.to_u64 : error_code
@@ -439,10 +531,12 @@ module HTTP3
       Log.info { "Graceful shutdown complete with error code 0x#{error_value.to_s(16)}" }
     end
 
-    # Close the connection immediately
+    # Immediately closes the HTTP/3 connection with `error_code` (sending a
+    # best-effort `GOAWAY` with `last_stream_id` and closing `#quic_session`).
     #
-    # @param error_code HTTP/3 error code (default: NO_ERROR)
-    # @param last_stream_id ID of last stream to be accepted (default: 0)
+    # ```
+    # conn.close(HTTP3::Error::NO_ERROR)
+    # ```
     def close(error_code : Error | UInt64 = 0_u64, last_stream_id : UInt64 = 0_u64)
       # Prevent multiple close calls
       return if @closing
@@ -487,49 +581,77 @@ module HTTP3
       Log.info { "Closed connection with error code 0x#{error_value.to_s(16)}" }
     end
 
-    # Close the connection with an error
+    # Logs `error` (and optional `message`) and closes the connection with that
+    # `HTTP3::Error` code.
+    #
+    # ```
+    # conn.close_with_error(HTTP3::Error::FRAME_UNEXPECTED, "Unexpected frame on control stream")
+    # ```
     def close_with_error(error : Error, message : String? = nil)
       Log.error { "Closing connection due to error: #{error} - #{message}" }
       close(error)
     end
 
-    # Callback for when new streams are opened
+    # Registers a callback invoked whenever a new request or push `Stream` is
+    # opened by the peer.
+    #
+    # ```
+    # conn.on_stream do |stream|
+    #   puts "Opened stream #{stream.quic_stream.id}"
+    # end
+    # ```
     def on_stream(&block : Stream ->)
       @on_stream = block
     end
 
-    # Get the next stream from the scheduler based on priority
-    # Returns nil if no streams are available
+    # Dequeues and returns the next highest-priority stream from `#scheduler`,
+    # or `nil` if no streams are queued.
+    #
+    # ```
+    # if stream = conn.next_prioritized_stream
+    #   # process stream
+    # end
+    # ```
     def next_prioritized_stream : Stream?
       @scheduler.dequeue
     end
 
-    # Configure server push rules
-    # Example:
-    #   connection.configure_push do |config|
-    #     config.on("/") do |path_config|
-    #       path_config.push "/style.css", content_type: "text/css"
-    #       path_config.push "/app.js", content_type: "application/javascript"
-    #     end
+    # Configures automatic HTTP/3 Server Push rules using the `ServerPushConfig` DSL.
+    #
+    # ```
+    # conn.configure_push do |config|
+    #   config.on("/") do |path_config|
+    #     path_config.push "/style.css", content_type: "text/css"
+    #     path_config.push "/app.js", content_type: "application/javascript"
     #   end
+    # end
+    # ```
     def configure_push(& : ServerPushConfig ->)
       config = ServerPushConfig.new
       yield config
       @push_manager = config.manager
     end
 
-    # Register an extended CONNECT protocol handler
-    # Example:
-    #   connection.register_protocol(ExtendedConnectHandler::Protocol::WebTransport) do |stream, headers|
-    #     session = WebTransportSession.new(stream, headers[":path"])
-    #     session.accept
-    #     # Handle WebTransport session...
-    #   end
+    # Registers an RFC 9220 Extended CONNECT handler for `protocol`.
+    #
+    # ```
+    # conn.register_protocol(HTTP3::ExtendedConnectHandler::Protocol::WebTransport) do |stream, headers|
+    #   session = HTTP3::WebTransportSession.new(stream, headers[":path"])
+    #   session.accept
+    # end
+    # ```
     def register_protocol(protocol : ExtendedConnectHandler::Protocol, &handler : Stream, HTTP::Headers ->)
       @extended_connect_handler.register(protocol, &handler)
     end
 
-    # Get the last error that occurred (for testing)
+    # Returns the most recent `HTTP3::Exception` recorded on this connection,
+    # or `nil` if no error has occurred.
+    #
+    # ```
+    # if err = conn.last_error
+    #   puts err.error_code
+    # end
+    # ```
     def last_error : HTTP3::Exception?
       @error_mutex.synchronize { @last_error }
     end
@@ -551,6 +673,13 @@ module HTTP3
       end
     end
 
+    # Priority weights used to resolve concurrent HTTP/3 protocol errors so
+    # more specific errors take precedence over generic ones (e.g.,
+    # `MISSING_SETTINGS` over `CLOSED_CRITICAL_STREAM`).
+    #
+    # ```
+    # HTTP3::Connection::ERROR_PRIORITIES[HTTP3::Error::MISSING_SETTINGS] # => 100
+    # ```
     ERROR_PRIORITIES = {
       Error::MISSING_SETTINGS           => 100,
       Error::SETTINGS_ERROR             => 95,
@@ -574,13 +703,21 @@ module HTTP3
       ERROR_PRIORITIES.fetch(error_code, 30)
     end
 
-    # Check if an error has occurred
+    # Returns `true` if any `HTTP3::Exception` has been recorded on this connection.
+    #
+    # ```
+    # conn.error? # => false
+    # ```
     def error? : Bool
       @error_mutex.synchronize { !@last_error.nil? }
     end
 
-    # Test helper: Simulate receiving MAX_PUSH_ID from peer
-    # Only for use in tests to set up push scenarios
+    # Test helper that simulates receiving a `MAX_PUSH_ID` frame with `push_id`
+    # from the peer, enabling server push in unit tests.
+    #
+    # ```
+    # conn.test_set_max_push_id(10_u64)
+    # ```
     def test_set_max_push_id(push_id : UInt64)
       @max_push_id = push_id
       @received_max_push_id = true

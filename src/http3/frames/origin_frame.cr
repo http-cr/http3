@@ -1,15 +1,40 @@
 require "./frame"
 
 module HTTP3
-  # ORIGIN frame (RFC 9412)
-  # Indicates what origins are served on this connection
-  # Used for connection coalescing
+  # HTTP/3 `ORIGIN` frame (RFC 9412).
+  #
+  # Sent by a server on the control stream to advertise the set of origins for
+  # which it is authoritative on this connection, enabling connection coalescing.
+  #
+  # ```
+  # frame = HTTP3::OriginFrame.new(["https://example.com", "https://api.example.com"])
+  # wire = frame.encode
+  # _, len, payload_io = HTTP3::Frame.decode_header(IO::Memory.new(wire))
+  # decoded = HTTP3::OriginFrame.decode(payload_io, len)
+  # decoded.origins # => ["https://example.com", "https://api.example.com"]
+  # ```
   class OriginFrame < Frame
+    # The list of ASCII-serialized origins advertised by this frame.
+    #
+    # ```
+    # frame = HTTP3::OriginFrame.new(["https://example.com"])
+    # frame.origins # => ["https://example.com"]
+    # ```
     getter origins : Array(String)
 
+    # Creates a new `OriginFrame` advertising `origins`.
+    #
+    # ```
+    # frame = HTTP3::OriginFrame.new(["https://example.com"])
+    # ```
     def initialize(@origins : Array(String))
     end
 
+    # Returns `FrameType::ORIGIN`.
+    #
+    # ```
+    # HTTP3::OriginFrame.new([] of String).type # => HTTP3::FrameType::ORIGIN
+    # ```
     def type : FrameType
       FrameType::ORIGIN
     end
@@ -23,6 +48,16 @@ module HTTP3
       end
     end
 
+    # Decodes an `OriginFrame` of `length` bytes from `payload_io`.
+    #
+    # Raises `HTTP3::Exception` (`Error::FRAME_ERROR`) if an individual origin
+    # length exceeds the remaining frame payload.
+    #
+    # ```
+    # wire = HTTP3::OriginFrame.new(["https://example.com"]).encode
+    # _, len, payload_io = HTTP3::Frame.decode_header(IO::Memory.new(wire))
+    # HTTP3::OriginFrame.decode(payload_io, len).origins # => ["https://example.com"]
+    # ```
     def self.decode(payload_io : IO, length : UInt64) : OriginFrame
       Frame.validate_length(length)
       origins = [] of String

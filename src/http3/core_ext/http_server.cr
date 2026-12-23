@@ -3,12 +3,8 @@ require "quic"
 require "../connection"
 require "../multi_session_server"
 
-# HTTP::Server extension for HTTP/3 support
-#
-# This adds the ability for HTTP::Server to bind to UDP and serve HTTP/3
-# alongside HTTP/1.1 and HTTP/2 on TCP.
-#
-# ## Example
+# Extends Crystal's `HTTP::Server` with `#bind_quic` for serving HTTP/3 over
+# QUIC/UDP alongside standard HTTP/1.1 and HTTP/2 TCP listeners.
 #
 # ```
 # require "http3/server"
@@ -18,33 +14,41 @@ require "../multi_session_server"
 # ssl_ctx.private_key = "key.pem"
 #
 # server = HTTP::Server.new { |context| context.response.print "Hello!" }
-#
-# # Bind TCP for HTTP/1.1 and HTTP/2
 # server.bind_tcp("0.0.0.0", 8080)
-#
-# # Bind UDP for HTTP/3 with TLS
 # server.bind_quic("0.0.0.0", 8443, ssl_ctx)
-#
 # server.listen
 # ```
-
 class HTTP::Server
   # Storage for HTTP/3 multi-session servers
   @http3_servers : Array(HTTP3::MultiSessionServer)?
   @http3_fibers : Array(Fiber)?
 
-  # Bind a QUIC/UDP endpoint for HTTP/3
+  # Binds a QUIC/UDP endpoint for HTTP/3 using an explicit `handler` proc.
   #
-  # This enables HTTP/3 support on the specified host and port.
-  # The server will advertise HTTP/3 availability via Alt-Svc header
-  # on HTTP/1.1 and HTTP/2 responses.
-  #
-  # ## Example with TLS
+  # Advertises HTTP/3 availability via the `Alt-Svc` header on HTTP/1.1 and
+  # HTTP/2 responses. Primarily useful in tests or when providing a custom
+  # handler proc directly.
   #
   # ```
   # require "http3/server"
   #
-  # # Create TLS context for server
+  # handler = ->(ctx : HTTP::Server::Context) { ctx.response.print "ok" }
+  # server = HTTP::Server.new(&handler)
+  # addr = server.bind_quic("127.0.0.1", 8443, ssl_ctx, handler)
+  # ```
+  def bind_quic(host : String, port : Int32, tls_context : OpenSSL::SSL::Context::Server?, handler : HTTP::Handler::HandlerProc) : Socket::IPAddress
+    bind_quic_impl(host, port, tls_context, handler)
+  end
+
+  # Binds a QUIC/UDP endpoint for HTTP/3 on `host` and `port`, reusing the
+  # server's configured request handler.
+  #
+  # Also sets `HTTP::Server::Response.http3_alt_svc` so HTTP/1.1 and HTTP/2
+  # responses advertise HTTP/3 availability via the `Alt-Svc` header.
+  #
+  # ```
+  # require "http3/server"
+  #
   # ssl_ctx = OpenSSL::SSL::Context::Server.new
   # ssl_ctx.certificate_chain = "server.crt"
   # ssl_ctx.private_key = "server.key"
@@ -53,12 +57,6 @@ class HTTP::Server
   # server.bind_quic("0.0.0.0", 443, ssl_ctx)
   # server.listen
   # ```
-  # Bind a QUIC endpoint - for testing only (requires explicit handler)
-  def bind_quic(host : String, port : Int32, tls_context : OpenSSL::SSL::Context::Server?, handler : HTTP::Handler::HandlerProc) : Socket::IPAddress
-    bind_quic_impl(host, port, tls_context, handler)
-  end
-
-  # Bind a QUIC endpoint - tries to extract handler from server (may not work in all cases)
   def bind_quic(host : String, port : Int32, tls_context : OpenSSL::SSL::Context::Server? = nil) : Socket::IPAddress
     # Try to extract the handler from @processor
     # This is a workaround since @handler is private in RequestProcessor
@@ -152,9 +150,14 @@ class HTTP::Server
     Log.info { "HTTP/3 servers stopped" }
   end
 
-  # Close all QUIC endpoints immediately
+  # Stops and releases all bound HTTP/3 QUIC endpoints.
   #
-  # Called when the server shuts down to clean up QUIC resources
+  # Sends `GOAWAY` frames to active sessions, waits for the drain period,
+  # and clears internal server and fiber references.
+  #
+  # ```
+  # server.close_quic_endpoints
+  # ```
   def close_quic_endpoints
     stop_http3_servers
 
@@ -162,9 +165,14 @@ class HTTP::Server
     @http3_fibers = nil
   end
 
-  # Override listen to start HTTP/3 servers
+  # Starts any bound HTTP/3 QUIC servers in background fibers, then starts
+  # the standard `HTTP::Server` TCP listener loop.
   #
-  # Starts HTTP/3 servers in background, then proceeds with normal TCP listen
+  # ```
+  # server.bind_tcp("0.0.0.0", 8080)
+  # server.bind_quic("0.0.0.0", 8443, ssl_ctx)
+  # server.listen
+  # ```
   def listen : Nil
     # Start HTTP/3 servers if any are bound
     start_http3_servers
@@ -173,7 +181,12 @@ class HTTP::Server
     previous_def
   end
 
-  # Override close to clean up HTTP/3 resources
+  # Closes all bound HTTP/3 QUIC endpoints and then closes the underlying
+  # `HTTP::Server`.
+  #
+  # ```
+  # server.close
+  # ```
   def close : Nil
     close_quic_endpoints
     previous_def

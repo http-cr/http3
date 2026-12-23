@@ -2,25 +2,47 @@ require "http/headers"
 require "./web_transport_session"
 
 module HTTP3
-  # Extended CONNECT Protocol Handler (RFC 9220)
+  # Extended CONNECT protocol dispatcher (RFC 9220).
   #
-  # Handles extended CONNECT requests with :protocol pseudo-header.
-  # Supports WebSocket, WebTransport, and other protocols.
+  # Dispatches HTTP/3 `CONNECT` requests carrying a `:protocol` pseudo-header
+  # (such as `"websocket"` or `"webtransport"`) to registered protocol handlers.
   #
-  # RFC 9220 Requirements:
-  # - Both peers must send SETTINGS_ENABLE_CONNECT_PROTOCOL = 1
-  # - :protocol pseudo-header must be present
-  # - :authority pseudo-header must be present
-  # - :path pseudo-header must be present for some protocols
+  # ```
+  # handler = HTTP3::ExtendedConnectHandler.new
+  # handler.register(HTTP3::ExtendedConnectHandler::Protocol::WebTransport) do |stream, headers|
+  #   session = HTTP3::WebTransportSession.new(stream, headers[":path"], headers)
+  #   session.accept
+  # end
+  # ```
   class ExtendedConnectHandler
+    # Structured logger for Extended CONNECT dispatch.
+    #
+    # ```
+    # HTTP3::ExtendedConnectHandler::Log.info { "Extended CONNECT registered" }
+    # ```
     Log = ::Log.for(self)
 
-    # Supported protocols
+    # Recognized `:protocol` pseudo-header values for Extended CONNECT (RFC 9220).
+    #
+    # ```
+    # proto = HTTP3::ExtendedConnectHandler::Protocol.from_string("webtransport")
+    # proto.to_s # => "webtransport"
+    # ```
     enum Protocol
+      # WebSocket over HTTP/3 (`:protocol = "websocket"`, RFC 9220).
       WebSocket
+
+      # WebTransport over HTTP/3 (`:protocol = "webtransport"`, `draft-ietf-webtrans-http3`).
       WebTransport
+
+      # Unrecognized `:protocol` value.
       Unknown
 
+      # Parses a `:protocol` header string (case-insensitively) into a `Protocol` enum value.
+      #
+      # ```
+      # HTTP3::ExtendedConnectHandler::Protocol.from_string("websocket") # => HTTP3::ExtendedConnectHandler::Protocol::WebSocket
+      # ```
       def self.from_string(value : String) : Protocol
         case value.downcase
         when "websocket"
@@ -32,6 +54,11 @@ module HTTP3
         end
       end
 
+      # Returns the canonical lowercase `:protocol` string for this value.
+      #
+      # ```
+      # HTTP3::ExtendedConnectHandler::Protocol::WebTransport.to_s # => "webtransport"
+      # ```
       def to_s : String
         case self
         when WebSocket
@@ -44,23 +71,46 @@ module HTTP3
       end
     end
 
-    # Callback type for handling extended CONNECT requests
+    # Callback proc type invoked for a matched Extended CONNECT request.
+    #
+    # ```
+    # cb : HTTP3::ExtendedConnectHandler::ProtocolHandler = ->(stream : HTTP3::Stream, headers : HTTP::Headers) { nil }
+    # ```
     alias ProtocolHandler = Proc(Stream, HTTP::Headers, Nil)
 
     # Protocol handlers
     @handlers : Hash(Protocol, ProtocolHandler)
 
+    # Creates an empty `ExtendedConnectHandler` with no registered protocols.
+    #
+    # ```
+    # handler = HTTP3::ExtendedConnectHandler.new
+    # ```
     def initialize
       @handlers = Hash(Protocol, ProtocolHandler).new
     end
 
-    # Register a handler for a specific protocol
+    # Registers a handler block for the given `protocol`.
+    #
+    # ```
+    # handler = HTTP3::ExtendedConnectHandler.new
+    # handler.register(HTTP3::ExtendedConnectHandler::Protocol::WebSocket) do |stream, headers|
+    #   HTTP3::ExtendedConnectHandler.send_success_response(stream)
+    # end
+    # ```
     def register(protocol : Protocol, &handler : Stream, HTTP::Headers ->)
       @handlers[protocol] = handler
     end
 
-    # Handle an extended CONNECT request
-    # Returns true if handled, false if no handler registered
+    # Validates and dispatches an Extended CONNECT request on `stream`.
+    #
+    # Returns `true` if a handler was registered for the requested `:protocol`
+    # and invoked, or `false` if no handler is registered. Raises
+    # `HTTP3::Exception` (`Error::MESSAGE_ERROR`) if required pseudo-headers are missing.
+    #
+    # ```
+    # handled = handler.handle(stream, headers)
+    # ```
     def handle(stream : Stream, headers : HTTP::Headers) : Bool
       # Validate that this is an extended CONNECT request
       unless headers[":method"]? == "CONNECT"
@@ -137,7 +187,12 @@ module HTTP3
       end
     end
 
-    # Helper: Send a successful extended CONNECT response
+    # Sends a `200` response on `stream` accepting the Extended CONNECT request,
+    # merging any `additional_headers` (such as `sec-websocket-accept`).
+    #
+    # ```
+    # HTTP3::ExtendedConnectHandler.send_success_response(stream)
+    # ```
     def self.send_success_response(stream : Stream, additional_headers : HTTP::Headers? = nil)
       headers = HTTP::Headers.new
       headers[":status"] = "200"
@@ -152,7 +207,12 @@ module HTTP3
       stream.send_headers(headers)
     end
 
-    # Helper: Send an error response for extended CONNECT
+    # Sends an error HTTP response with `status` and optional plain-text `reason`,
+    # then finishes `stream`.
+    #
+    # ```
+    # HTTP3::ExtendedConnectHandler.send_error_response(stream, 403, "Forbidden")
+    # ```
     def self.send_error_response(stream : Stream, status : Int32, reason : String? = nil)
       headers = HTTP::Headers.new
       headers[":status"] = status.to_s

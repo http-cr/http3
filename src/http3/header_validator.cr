@@ -2,15 +2,33 @@ require "http/headers"
 require "log"
 
 module HTTP3
-  # Header Validator
+  # Validates HTTP/3 request, response, content-length, and trailer headers
+  # according to RFC 9114 Sections 4.1–4.2, RFC 9110 Sections 5.1/6.5/8.6,
+  # and RFC 9220 (Extended CONNECT).
   #
-  # Validates HTTP headers according to RFC 9114 Section 4.1 and 4.2
-  # Ensures compliance with HTTP/3 header field requirements
+  # ```
+  # headers = HTTP::Headers{
+  #   ":method"    => "GET",
+  #   ":scheme"    => "https",
+  #   ":authority" => "example.com",
+  #   ":path"      => "/",
+  # }
+  # HTTP3::HeaderValidator.validate_request_headers(headers)
+  # ```
   module HeaderValidator
+    # Structured logger for header validation diagnostics.
+    #
+    # ```
+    # HTTP3::HeaderValidator::Log.debug { "Validating headers" }
+    # ```
     Log = ::Log.for("http3.header_validator")
 
-    # Connection-specific headers that MUST NOT be present in HTTP/3
-    # RFC 9114 Section 4.2 - HTTP Fields
+    # Connection-specific header names that MUST NOT appear in HTTP/3
+    # (RFC 9114 Section 4.2).
+    #
+    # ```
+    # HTTP3::HeaderValidator::CONNECTION_SPECIFIC_HEADERS.includes?("connection") # => true
+    # ```
     CONNECTION_SPECIFIC_HEADERS = [
       "connection",
       "keep-alive",
@@ -19,17 +37,38 @@ module HTTP3
       "upgrade",
     ]
 
-    # Valid characters in field names (RFC 9110 Section 5.1)
-    # Field names in HTTP/3 must be lowercase (RFC 9114 Section 4.2)
-    # tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
-    #         "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA (lowercase in HTTP/3)
+    # Regular expression matching valid lowercase HTTP/3 field names
+    # (RFC 9110 Section 5.1 `tchar` + leading `:` for pseudo-headers).
+    #
+    # ```
+    # "content-type" =~ HTTP3::HeaderValidator::VALID_FIELD_NAME_CHARS # => 0
+    # ```
     VALID_FIELD_NAME_CHARS = /^[:a-z0-9!#$%&'*+\-.^_`|~]+$/
 
+    # Allowed request pseudo-header names (RFC 9114 Section 4.1.1 and RFC 9220).
+    #
+    # ```
+    # HTTP3::HeaderValidator::VALID_REQUEST_PSEUDO_HEADERS.includes?(":method") # => true
+    # ```
     VALID_REQUEST_PSEUDO_HEADERS = [":method", ":scheme", ":authority", ":path", ":protocol"]
 
-    # Validate request headers
-    # RFC 9114 Section 4.1.1 - Request Pseudo-Header Fields
-    # RFC 9220 - Extended CONNECT support
+    # Validates HTTP/3 request headers (RFC 9114 Section 4.1.1 and RFC 9220).
+    #
+    # Raises `HTTP3::Exception` (`Error::MESSAGE_ERROR`) on uppercase or invalid
+    # field names, missing/duplicate/misordered pseudo-headers, forbidden
+    # connection-specific headers, invalid `TE` values, or mismatched
+    # `:authority` / `Host` headers. Pass `enable_connect_protocol: true` to
+    # permit `:protocol` on `CONNECT` requests.
+    #
+    # ```
+    # headers = HTTP::Headers{
+    #   ":method"    => "GET",
+    #   ":scheme"    => "https",
+    #   ":authority" => "example.com",
+    #   ":path"      => "/index.html",
+    # }
+    # HTTP3::HeaderValidator.validate_request_headers(headers)
+    # ```
     def self.validate_request_headers(headers : HTTP::Headers, enable_connect_protocol : Bool = false)
       validate_field_names(headers)
       pseudo_headers = extract_and_validate_request_fields(headers)
@@ -194,8 +233,16 @@ module HTTP3
       end
     end
 
-    # Validate response headers
-    # RFC 9114 Section 4.1.2 - Response Pseudo-Header Fields
+    # Validates HTTP/3 response headers (RFC 9114 Section 4.1.2).
+    #
+    # Requires lowercase valid field names, exactly one 3-digit `:status`
+    # pseudo-header before any regular headers, and no connection-specific headers.
+    # Raises `HTTP3::Exception` (`Error::MESSAGE_ERROR`) on any violation.
+    #
+    # ```
+    # headers = HTTP::Headers{":status" => "200", "content-type" => "text/plain"}
+    # HTTP3::HeaderValidator.validate_response_headers(headers)
+    # ```
     def self.validate_response_headers(headers : HTTP::Headers)
       # Check for uppercase field names (RFC 9114 Section 4.2)
       # and invalid characters (RFC 9110 Section 5.1)
@@ -280,8 +327,15 @@ module HTTP3
       end
     end
 
-    # Validate Content-Length against actual body size
-    # RFC 9114 Section 4.1.2 - Content-Length must match DATA frame total
+    # Validates that any `Content-Length` header in `headers` is a valid unsigned
+    # integer (consistent across duplicates) and equals `actual_size` (RFC 9114 Section 4.1.2).
+    #
+    # Raises `HTTP3::Exception` (`Error::MESSAGE_ERROR`) on mismatch or malformed values.
+    #
+    # ```
+    # headers = HTTP::Headers{"content-length" => "5"}
+    # HTTP3::HeaderValidator.validate_content_length(headers, 5_u64)
+    # ```
     def self.validate_content_length(headers : HTTP::Headers, actual_size : UInt64)
       content_length_values = headers.get?("Content-Length")
       return unless content_length_values
@@ -321,9 +375,16 @@ module HTTP3
       end
     end
 
-    # Validate trailer headers (HTTP/3 trailers)
-    # RFC 9110 Section 6.5: Trailers are header fields sent after the message content
-    # RFC 9114 Section 4.1: Trailers are sent in a HEADERS frame with END_STREAM flag
+    # Validates HTTP/3 trailer headers (RFC 9110 Section 6.5, RFC 9114 Section 4.1).
+    #
+    # Rejects uppercase/invalid field names, pseudo-headers, connection-specific
+    # headers, and headers forbidden in trailers (such as `content-length`,
+    # `host`, `authorization`, `set-cookie`, etc.).
+    #
+    # ```
+    # trailers = HTTP::Headers{"x-checksum" => "sha256=abc123"}
+    # HTTP3::HeaderValidator.validate_trailer_headers(trailers)
+    # ```
     def self.validate_trailer_headers(headers : HTTP::Headers)
       # Check for uppercase field names and invalid characters
       headers.each do |name, _values|

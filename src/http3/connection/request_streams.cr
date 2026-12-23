@@ -155,7 +155,22 @@ module HTTP3
       stream.finish
     end
 
-    # Open a new request stream (client mode)
+    # Opens a new client-initiated bidirectional HTTP/3 request stream.
+    #
+    # Raises `HTTP3::Exception` (`Error::REQUEST_REJECTED`) if a `GOAWAY` frame
+    # has already been received, or `Error::STREAM_CREATION_ERROR` if the QUIC
+    # peer stream limit is exceeded.
+    #
+    # ```
+    # stream = conn.create_request_stream
+    # stream.send_headers(HTTP::Headers{
+    #   ":method"    => "GET",
+    #   ":scheme"    => "https",
+    #   ":authority" => "example.com",
+    #   ":path"      => "/",
+    # })
+    # stream.finish
+    # ```
     def create_request_stream : Stream
       # RFC 9114 Section 5.2: Cannot create new requests after receiving GOAWAY
       if @received_goaway_stream_id
@@ -179,7 +194,15 @@ module HTTP3
       end
     end
 
-    # Send a request (client mode)
+    # Convenience helper (client mode) that opens a new request stream, sends
+    # `HEADERS` (with `:method`, `:scheme = "https"`, `:path`, plus `headers`),
+    # optionally sends `body` in a `DATA` frame, finishes the stream, and
+    # returns the `Stream` for reading the response.
+    #
+    # ```
+    # stream = conn.send_request("POST", "/echo", HTTP::Headers{":authority" => "example.com"}, "hello")
+    # response_headers = stream.read_headers
+    # ```
     def send_request(method : String, path : String, headers : HTTP::Headers, body : String | Bytes | IO | Nil = nil) : Stream
       stream = create_request_stream
 

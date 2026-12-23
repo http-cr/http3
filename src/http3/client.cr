@@ -1,13 +1,3 @@
-# HTTP/3 Client Support (RFC 9114 + RFC 9220 Extended CONNECT + WebTransport)
-#
-# Example:
-#   require "http3"
-#
-#   HTTP3::Client.new("example.com", 443) do |client|
-#     response = client.get("/")
-#     puts response.body
-#   end
-
 require "http/client"
 require "openssl"
 require "quic"
@@ -16,11 +6,53 @@ require "./stream"
 require "./extended_connect"
 
 module HTTP3
+  # HTTP/3 client (RFC 9114) with support for RFC 9220 Extended CONNECT and
+  # WebTransport (`draft-ietf-webtrans-http3`).
+  #
+  # Lazily establishes a QUIC/TLS 1.3 connection (`ALPN: "h3"`) on the first
+  # request and reuses it for subsequent multiplexed requests.
+  #
+  # ```
+  # require "http3"
+  #
+  # HTTP3::Client.new("example.com", 443) do |client|
+  #   response = client.get("/")
+  #   puts response.status_code
+  #   puts response.body
+  # end
+  # ```
   class Client
+    # Remote hostname or IP address to connect to.
+    #
+    # ```
+    # client = HTTP3::Client.new("example.com", 443)
+    # client.host # => "example.com"
+    # ```
     getter host : String
+
+    # Remote UDP port to connect to (default `443`).
+    #
+    # ```
+    # client = HTTP3::Client.new("example.com", 8443)
+    # client.port # => 8443
+    # ```
     getter port : Int32
+
+    # Whether the `:scheme` pseudo-header uses `"https"` (`true`) or `"http"` (`false`).
+    #
+    # ```
+    # client = HTTP3::Client.new("example.com")
+    # client.tls # => true
+    # ```
     # ameba:disable Naming/QueryBoolMethods
     getter tls : Bool
+
+    # Handshake and connection timeout.
+    #
+    # ```
+    # client = HTTP3::Client.new("example.com", timeout: 10.seconds)
+    # client.timeout # => 10.seconds
+    # ```
     getter timeout : Time::Span
 
     @endpoint : QUIC::Endpoint?
@@ -29,6 +61,14 @@ module HTTP3
     @ssl_context : OpenSSL::SSL::Context::Client?
     @verify_mode : OpenSSL::SSL::VerifyMode
 
+    # Creates a new `Client`, yields it to the block, and ensures `#close` is
+    # called when the block returns or raises.
+    #
+    # ```
+    # HTTP3::Client.new("example.com", 443) do |client|
+    #   puts client.get("/").body
+    # end
+    # ```
     def self.new(
       host : String,
       port : Int32 = 443,
@@ -46,6 +86,16 @@ module HTTP3
       end
     end
 
+    # Creates a new `Client` targeting `host` and `port`.
+    #
+    # The underlying QUIC connection is established lazily on the first request.
+    # Call `#close` when finished to release the UDP socket and QUIC session.
+    #
+    # ```
+    # client = HTTP3::Client.new("127.0.0.1", 8443, verify_mode: OpenSSL::SSL::VerifyMode::NONE)
+    # response = client.get("/health")
+    # client.close
+    # ```
     def initialize(
       @host : String,
       @port : Int32 = 443,
@@ -56,35 +106,80 @@ module HTTP3
     )
     end
 
+    # Sends an HTTP/3 `GET` request to `path`.
+    #
+    # ```
+    # response = client.get("/api/items", HTTP::Headers{"accept" => "application/json"})
+    # ```
     def get(path : String, headers : HTTP::Headers? = nil) : HTTP::Client::Response
       exec("GET", path, headers, nil)
     end
 
+    # Sends an HTTP/3 `POST` request to `path` with an optional `body`.
+    #
+    # ```
+    # response = client.post("/api/items", body: %({"name":"widget"}))
+    # ```
     def post(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO | Nil = nil) : HTTP::Client::Response
       exec("POST", path, headers, body)
     end
 
+    # Sends an HTTP/3 `PUT` request to `path` with an optional `body`.
+    #
+    # ```
+    # response = client.put("/api/items/1", body: %({"name":"updated"}))
+    # ```
     def put(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO | Nil = nil) : HTTP::Client::Response
       exec("PUT", path, headers, body)
     end
 
+    # Sends an HTTP/3 `DELETE` request to `path`.
+    #
+    # ```
+    # response = client.delete("/api/items/1")
+    # ```
     def delete(path : String, headers : HTTP::Headers? = nil) : HTTP::Client::Response
       exec("DELETE", path, headers, nil)
     end
 
+    # Sends an HTTP/3 `HEAD` request to `path`.
+    #
+    # ```
+    # response = client.head("/index.html")
+    # ```
     def head(path : String, headers : HTTP::Headers? = nil) : HTTP::Client::Response
       exec("HEAD", path, headers, nil)
     end
 
+    # Sends an HTTP/3 `OPTIONS` request to `path`.
+    #
+    # ```
+    # response = client.options("/api/items")
+    # ```
     def options(path : String, headers : HTTP::Headers? = nil) : HTTP::Client::Response
       exec("OPTIONS", path, headers, nil)
     end
 
+    # Sends an HTTP/3 `PATCH` request to `path` with an optional `body`.
+    #
+    # ```
+    # response = client.patch("/api/items/1", body: %({"active":true}))
+    # ```
     def patch(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO | Nil = nil) : HTTP::Client::Response
       exec("PATCH", path, headers, body)
     end
 
-    # Open a WebTransport session over HTTP/3 using RFC 9220 Extended CONNECT (draft-ietf-webtrans-http3).
+    # Opens a WebTransport session over HTTP/3 using RFC 9220 Extended CONNECT
+    # (`:protocol = "webtransport"`).
+    #
+    # Raises `HTTP3::Exception` (`Error::REQUEST_REJECTED`) if the server
+    # responds with a non-2xx HTTP status.
+    #
+    # ```
+    # session = client.connect_webtransport("/wt")
+    # session.send_datagram("ping".to_slice)
+    # session.close
+    # ```
     def connect_webtransport(path : String, headers : HTTP::Headers? = nil) : WebTransportSession
       connection = ensure_connection!
       stream = connection.create_request_stream
@@ -117,7 +212,13 @@ module HTTP3
       WebTransportSession.new(stream, path, resp_headers)
     end
 
-    # Execute an HTTP/3 request and return a standard `HTTP::Client::Response`.
+    # Executes an arbitrary HTTP/3 request (`method`, `path`, optional `headers`
+    # and `body`) and returns a standard `HTTP::Client::Response`.
+    #
+    # ```
+    # response = client.exec("POST", "/submit", HTTP::Headers{"content-type" => "text/plain"}, "hello")
+    # response.status_code # => 200
+    # ```
     def exec(method : String, path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO | Nil = nil) : HTTP::Client::Response
       connection = ensure_connection!
       stream = connection.create_request_stream
@@ -262,6 +363,11 @@ module HTTP3
       end
     end
 
+    # Closes the HTTP/3 connection, underlying QUIC session, and local UDP endpoint.
+    #
+    # ```
+    # client.close
+    # ```
     def close : Nil
       @connection.try(&.close)
       @quic_session.try(&.close)

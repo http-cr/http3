@@ -130,8 +130,26 @@ module HTTP3
       end
     end
 
-    # Send a push promise (server only, RFC 9114 Section 4.6)
-    # Returns the push stream if successful, nil if push was cancelled or limit reached
+    # Sends a `PUSH_PROMISE` frame on `request_stream` with the promised
+    # request `headers` and opens the corresponding unidirectional push stream
+    # (server only, RFC 9114 Section 4.6).
+    #
+    # Returns the newly opened push `Stream`, or `nil` if the client has not
+    # sent `MAX_PUSH_ID`, the push limit has been reached, or the push ID was
+    # already cancelled.
+    #
+    # ```
+    # push_headers = HTTP::Headers{
+    #   ":method"    => "GET",
+    #   ":scheme"    => "https",
+    #   ":authority" => "example.com",
+    #   ":path"      => "/style.css",
+    # }
+    # if push_stream = conn.push_promise(request_stream, push_headers)
+    #   push_stream.send_headers(HTTP::Headers{":status" => "200"})
+    #   push_stream.send_data("body{}".to_slice, fin: true)
+    # end
+    # ```
     def push_promise(request_stream : Stream, headers : HTTP::Headers) : Stream?
       # Only servers can push
       unless @role == Role::Server

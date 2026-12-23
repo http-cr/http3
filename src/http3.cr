@@ -1,11 +1,31 @@
-# HTTP/3 implementation for Crystal
+require "./http3/core_ext/http_headers"
+require "./http3/varint"
+require "./http3/error"
+require "./http3/frame"
+require "./http3/settings"
+require "./http3/priority"
+require "./http3/datagram"
+require "./http3/capsule"
+require "./http3/stream_protocol"
+require "./http3/header_validator"
+require "./http3/stream"
+require "./http3/scheduler"
+require "./http3/server_push"
+require "./http3/extended_connect"
+require "./http3/connection"
+require "./http3/client"
+
+# HTTP/3 (RFC 9114) implementation for Crystal over QUIC (RFC 9000).
 #
-# This shard provides HTTP/3 support for Crystal's HTTP::Server and HTTP::Client
-# following the same pattern as the http2 shard.
+# Provides both an HTTP/3 client (`HTTP3::Client`), an HTTP/3 server
+# (`HTTP3::Server`), and extensions to Crystal's standard `HTTP::Server`
+# (via `require "http3/server"`) for seamless dual-stack HTTP/1.1, HTTP/2,
+# and HTTP/3 support.
 #
 # ## Server Usage
 #
-# Simply require "http3/server" to make any HTTP::Server HTTP/3 capable:
+# Require `"http3/server"` to add `HTTP::Server#bind_quic` to any standard
+# `HTTP::Server`:
 #
 # ```
 # require "http3/server"
@@ -38,32 +58,20 @@
 # ## Protocol Details
 #
 # HTTP/3 runs over QUIC (RFC 9000) instead of TCP, using UDP.
-# Key features:
+# Key features include:
 # - 0-RTT connection establishment
 # - Stream multiplexing without head-of-line blocking
 # - Built-in encryption (TLS 1.3)
 # - QPACK header compression (RFC 9204)
+# - HTTP/3 Datagrams (RFC 9297), Extended CONNECT (RFC 9220), and WebTransport
 #
-# Clients discover HTTP/3 availability via the Alt-Svc header
-# in HTTP/1.1 and HTTP/2 responses.
-
-require "./http3/core_ext/http_headers"
-require "./http3/varint"
-require "./http3/error"
-require "./http3/frame"
-require "./http3/settings"
-require "./http3/priority"
-require "./http3/datagram"
-require "./http3/capsule"
-require "./http3/stream_protocol"
-require "./http3/header_validator"
-require "./http3/stream"
-require "./http3/scheduler"
-require "./http3/server_push"
-require "./http3/extended_connect"
-require "./http3/connection"
-require "./http3/client"
-
+# Clients discover HTTP/3 availability via the `Alt-Svc` header in HTTP/1.1
+# and HTTP/2 responses.
 module HTTP3
+  # The current version of the `http3` shard.
+  #
+  # ```
+  # HTTP3::VERSION # => "1.0.0"
+  # ```
   VERSION = "1.0.0"
 end

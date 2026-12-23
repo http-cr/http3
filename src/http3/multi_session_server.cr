@@ -2,12 +2,11 @@ require "./connection"
 require "quic"
 
 module HTTP3
-  # Multi-client HTTP/3 Server
+  # Multi-client HTTP/3 Server over a single UDP socket (`QUIC::Endpoint`).
   #
-  # Handles multiple concurrent QUIC sessions and HTTP/3 connections.
-  # Routes incoming datagrams to the correct session based on connection ID.
-  #
-  # ## Example
+  # Multiplexes incoming QUIC packets across multiple concurrent client
+  # sessions using QUIC Connection IDs, drives HTTP/3 request handlers, and
+  # optionally accepts WebTransport sessions via `#on_webtransport`.
   #
   # ```
   # ssl_ctx = OpenSSL::SSL::Context::Server.new
@@ -25,25 +24,85 @@ module HTTP3
   # server.listen
   # ```
   class MultiSessionServer
+    # Structured logger for multi-session server lifecycle and packet routing.
+    #
+    # ```
+    # HTTP3::MultiSessionServer::Log.info { "Server ready" }
+    # ```
     Log = ::Log.for(self)
 
+    # Per-client session state tracked by `MultiSessionServer`.
+    #
+    # ```
+    # info = HTTP3::MultiSessionServer::SessionInfo.new(quic_session, http3_conn)
+    # info.update_activity
+    # ```
     struct SessionInfo
+      # The underlying `QUIC::Session` for this client.
+      #
+      # ```
+      # info.quic_session # => QUIC::Session
+      # ```
       getter quic_session : QUIC::Session
+
+      # The `HTTP3::Connection` layered on top of `#quic_session`.
+      #
+      # ```
+      # info.http3_connection # => HTTP3::Connection
+      # ```
       getter http3_connection : HTTP3::Connection
+
+      # Timestamp of the most recent packet or activity on this session.
+      #
+      # ```
+      # info.last_activity # => Time::Instant
+      # ```
       getter last_activity : Time::Instant
+
+      # Queue of newly opened peer `QUIC::Stream`s awaiting HTTP/3 dispatch.
+      #
+      # ```
+      # info.pending_streams.size # => 0
+      # ```
       getter pending_streams : Deque(QUIC::Stream)
 
+      # Creates a new `SessionInfo` pairing `quic_session` and `http3_connection`.
+      #
+      # ```
+      # info = HTTP3::MultiSessionServer::SessionInfo.new(quic_session, http3_conn)
+      # ```
       def initialize(@quic_session, @http3_connection)
         @last_activity = Time.instant
         @pending_streams = Deque(QUIC::Stream).new
       end
 
+      # Refreshes `#last_activity` to `Time.instant`.
+      #
+      # ```
+      # info.update_activity
+      # ```
       def update_activity
         @last_activity = Time.instant
       end
     end
 
+    # The underlying `QUIC::Endpoint` UDP socket bound by this server.
+    #
+    # ```
+    # server.endpoint.bound_address
+    # ```
     getter endpoint : QUIC::Endpoint
+
+    # Optional callback invoked for each incoming WebTransport session.
+    # Setting this enables Extended CONNECT, HTTP/3 Datagrams, and WebTransport
+    # in server `SETTINGS`.
+    #
+    # ```
+    # server.on_webtransport = ->(session : HTTP3::WebTransportSession) {
+    #   session.accept
+    #   nil
+    # }
+    # ```
     property on_webtransport : Proc(WebTransportSession, Nil)?
 
     @ssl_context : OpenSSL::SSL::Context::Server?
@@ -55,6 +114,18 @@ module HTTP3
     @session_timeout : Time::Span
     @cleanup_interval : Time::Span
 
+    # Creates a new `MultiSessionServer` bound to `host` and `port` with the
+    # given TLS `ssl_context` (ALPN `"h3"` is configured automatically) and
+    # HTTP request `handler`.
+    #
+    # ```
+    # server = HTTP3::MultiSessionServer.new(
+    #   host: "127.0.0.1",
+    #   port: 8443,
+    #   ssl_context: ssl_ctx,
+    #   handler: ->(ctx : HTTP::Server::Context) { ctx.response.print "ok" }
+    # )
+    # ```
     def initialize(host : String, port : Int32, @ssl_context : OpenSSL::SSL::Context::Server?, @handler : HTTP::Server::Context ->,
                    session_timeout : Time::Span = 30.seconds, cleanup_interval : Time::Span = 60.seconds)
       # Set ALPN for HTTP/3 if SSL context is provided
@@ -80,6 +151,12 @@ module HTTP3
       Log.info { "Session timeout: #{@session_timeout}, cleanup interval: #{@cleanup_interval}" }
     end
 
+    # Starts the UDP endpoint, spawns background idle-cleanup and session-flush
+    # fibers, and enters the main datagram receive loop until `#stop` is called.
+    #
+    # ```
+    # server.listen
+    # ```
     def listen
       @endpoint.start
       @running = true
@@ -165,11 +242,22 @@ module HTTP3
       end
     end
 
+    # Stops the main receive loop and closes the underlying UDP `#endpoint`.
+    #
+    # ```
+    # server.stop
+    # ```
     def stop
       @running = false
       @endpoint.close
     end
 
+    # Fixed byte length of server-issued QUIC Source Connection IDs (`16` bytes)
+    # used to decode short-header 1-RTT packet DCIDs.
+    #
+    # ```
+    # HTTP3::MultiSessionServer::SERVER_SCID_LEN # => 16
+    # ```
     SERVER_SCID_LEN = 16
 
     private def process_datagram

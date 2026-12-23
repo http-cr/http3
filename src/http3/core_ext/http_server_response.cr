@@ -1,24 +1,34 @@
 require "http/server"
 
-# HTTP::Server::Response extension for Alt-Svc header injection
+# Extends `HTTP::Server::Response` to automatically inject an `Alt-Svc` header
+# on HTTP/1.1 and HTTP/2 responses when an HTTP/3 endpoint is bound.
 #
-# This automatically adds the Alt-Svc header to HTTP/1.1 and HTTP/2 responses
-# to advertise HTTP/3 availability.
-#
-# The Alt-Svc header tells clients that the same service is available over HTTP/3
-# on the specified port, allowing them to upgrade on subsequent connections.
-
+# ```
+# HTTP::Server::Response.http3_alt_svc = "h3=\":443\"; ma=86400"
+# HTTP::Server::Response.http3_alt_svc # => "h3=\":443\"; ma=86400"
+# ```
 class HTTP::Server::Response
   # Class variable to store the Alt-Svc value
   # Set by HTTP::Server#bind_quic when a QUIC endpoint is bound
   @@http3_alt_svc : String?
 
-  # Set the Alt-Svc value to advertise HTTP/3
+  # Sets the `Alt-Svc` header value advertised on non-HTTP/3 responses.
+  #
+  # Automatically configured by `HTTP::Server#bind_quic`.
+  #
+  # ```
+  # HTTP::Server::Response.http3_alt_svc = "h3=\":8443\""
+  # ```
   def self.http3_alt_svc=(value : String)
     @@http3_alt_svc = value
   end
 
-  # Get the current Alt-Svc value
+  # Returns the configured `Alt-Svc` header value, or `nil` if HTTP/3
+  # advertisement is not enabled.
+  #
+  # ```
+  # HTTP::Server::Response.http3_alt_svc # => "h3=\":8443\""
+  # ```
   def self.http3_alt_svc : String?
     @@http3_alt_svc
   end

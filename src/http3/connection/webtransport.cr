@@ -1,13 +1,32 @@
 module HTTP3
   class Connection
+    # Registers an active `WebTransportSession` on this connection so incoming
+    # WebTransport bidirectional/unidirectional streams can be routed to it.
+    #
+    # ```
+    # conn.register_webtransport_session(session)
+    # ```
     def register_webtransport_session(session : WebTransportSession) : Nil
       @webtransport_sessions[session.session_id] = session
     end
 
+    # Unregisters the `WebTransportSession` identified by `session_id`.
+    #
+    # ```
+    # conn.unregister_webtransport_session(session.session_id)
+    # ```
     def unregister_webtransport_session(session_id : UInt64) : Nil
       @webtransport_sessions.delete(session_id)
     end
 
+    # Looks up an active `WebTransportSession` by `session_id`, returning `nil`
+    # if no session is registered for that ID.
+    #
+    # ```
+    # if wt = conn.webtransport_session?(0_u64)
+    #   wt.send_datagram("hello".to_slice)
+    # end
+    # ```
     def webtransport_session?(session_id : UInt64) : WebTransportSession?
       @webtransport_sessions[session_id]?
     end
@@ -68,8 +87,14 @@ module HTTP3
       end
     end
 
-    # Send a datagram (RFC 9297)
-    # Raises if datagrams are not enabled on this connection
+    # Encodes and sends an HTTP/3 datagram (RFC 9297) associated with `stream_id`.
+    #
+    # Raises `HTTP3::Exception` (`Error::GENERAL_PROTOCOL_ERROR`) if HTTP/3
+    # datagrams have not been negotiated via `SETTINGS_H3_DATAGRAM`.
+    #
+    # ```
+    # conn.send_datagram(stream.quic_stream.id, "ping".to_slice)
+    # ```
     def send_datagram(stream_id : UInt64, payload : Bytes)
       unless @datagram_enabled
         raise HTTP3::Exception.new(HTTP3::Error::GENERAL_PROTOCOL_ERROR,
@@ -82,8 +107,12 @@ module HTTP3
       Log.debug { "Sent datagram for stream #{stream_id}, payload size: #{payload.size}" }
     end
 
-    # Handle an incoming datagram (RFC 9297)
-    # Routes the datagram to the appropriate stream
+    # Decodes an incoming QUIC `DATAGRAM` payload as an HTTP/3 `Datagram`
+    # (RFC 9297) and delivers it to the matching stream in `#streams`.
+    #
+    # ```
+    # conn.handle_datagram(raw_datagram_bytes)
+    # ```
     def handle_datagram(data : Bytes)
       datagram = Datagram.decode(data)
       stream_id = datagram.stream_id

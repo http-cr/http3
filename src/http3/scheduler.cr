@@ -1,12 +1,23 @@
 require "./priority"
 
 module HTTP3
-  # Stream Scheduler
+  # Priority-based HTTP/3 stream scheduler (RFC 9218).
   #
-  # Schedules streams based on priority (RFC 9218).
-  # Lower urgency values = higher priority (0 is highest, 7 is lowest).
-  # Incremental streams may be interleaved with other streams.
+  # Orders streams across 8 urgency levels (`0` = highest priority, `7` = lowest
+  # priority), using FIFO within each urgency level or round-robin interleaving
+  # for incremental streams via `#dequeue_with_interleaving`.
+  #
+  # ```
+  # scheduler = HTTP3::Scheduler.new
+  # scheduler.enqueue(stream)
+  # next_stream = scheduler.dequeue
+  # ```
   class Scheduler
+    # Structured logger for stream scheduling diagnostics.
+    #
+    # ```
+    # HTTP3::Scheduler::Log.debug { "Scheduling streams" }
+    # ```
     Log = ::Log.for(self)
 
     # Streams waiting to be processed, grouped by urgency
@@ -15,6 +26,12 @@ module HTTP3
     # Track stream creation order for FIFO within same priority
     @stream_order : Hash(UInt64, Time::Instant)
 
+    # Creates an empty `Scheduler` with queues initialized for urgency levels `0..7`.
+    #
+    # ```
+    # scheduler = HTTP3::Scheduler.new
+    # scheduler.empty? # => true
+    # ```
     def initialize
       @queues = Hash(UInt8, Array(Stream)).new
       @stream_order = Hash(UInt64, Time::Instant).new
@@ -25,7 +42,12 @@ module HTTP3
       end
     end
 
-    # Add a stream to the scheduler
+    # Adds `stream` to the queue matching `stream.priority.urgency`.
+    #
+    # ```
+    # scheduler.enqueue(stream)
+    # scheduler.size # => 1
+    # ```
     def enqueue(stream : Stream)
       urgency = stream.priority.urgency
       @queues[urgency] << stream
@@ -34,8 +56,14 @@ module HTTP3
       Log.debug { "Enqueued stream #{stream.quic_stream.id} with urgency #{urgency}" }
     end
 
-    # Get the next stream to process based on priority
-    # Returns nil if no streams are available
+    # Removes and returns the highest-priority stream in FIFO order, or `nil`
+    # if the scheduler is empty.
+    #
+    # ```
+    # if stream = scheduler.dequeue
+    #   # write next chunk for stream
+    # end
+    # ```
     def dequeue : Stream?
       # Check queues in priority order (0 = highest priority)
       8.times do |urgency|
@@ -56,7 +84,11 @@ module HTTP3
       nil
     end
 
-    # Peek at the next stream without removing it
+    # Returns the highest-priority stream without removing it, or `nil` if empty.
+    #
+    # ```
+    # next_up = scheduler.peek
+    # ```
     def peek : Stream?
       8.times do |urgency|
         urgency_u8 = urgency.to_u8
@@ -66,7 +98,11 @@ module HTTP3
       nil
     end
 
-    # Remove a stream from the scheduler (e.g., when it's cancelled)
+    # Removes `stream` from the scheduler (e.g., when cancelled or closed).
+    #
+    # ```
+    # scheduler.remove(stream)
+    # ```
     def remove(stream : Stream)
       urgency = stream.priority.urgency
       @queues[urgency].delete(stream)
@@ -75,7 +111,12 @@ module HTTP3
       Log.debug { "Removed stream #{stream.quic_stream.id} from scheduler" }
     end
 
-    # Update a stream's priority and re-queue it
+    # Updates `stream.priority` to `new_priority` and moves it to the
+    # corresponding urgency queue.
+    #
+    # ```
+    # scheduler.update_priority(stream, HTTP3::Priority.new(0_u8, true))
+    # ```
     def update_priority(stream : Stream, new_priority : Priority)
       # Remove from old queue
       old_urgency = stream.priority.urgency
@@ -91,22 +132,38 @@ module HTTP3
       Log.debug { "Updated stream #{stream.quic_stream.id} priority from urgency #{old_urgency} to #{new_urgency}" }
     end
 
-    # Get the number of streams in the scheduler
+    # Returns the total number of streams currently queued across all urgency levels.
+    #
+    # ```
+    # scheduler.size # => 0
+    # ```
     def size : Int32
       @queues.values.sum(&.size)
     end
 
-    # Check if the scheduler is empty
+    # Returns `true` if no streams are currently queued.
+    #
+    # ```
+    # scheduler.empty? # => true
+    # ```
     def empty? : Bool
       @queues.values.all?(&.empty?)
     end
 
-    # Get streams at a specific urgency level
+    # Returns a shallow copy of the queued streams at `urgency` (`0..7`).
+    #
+    # ```
+    # urgent = scheduler.streams_at_urgency(0_u8)
+    # ```
     def streams_at_urgency(urgency : UInt8) : Array(Stream)
       @queues[urgency].dup
     end
 
-    # Get all streams sorted by priority (highest first)
+    # Returns all queued streams ordered from highest priority (`0`) to lowest (`7`).
+    #
+    # ```
+    # ordered = scheduler.all_streams
+    # ```
     def all_streams : Array(Stream)
       streams = [] of Stream
       8.times do |urgency|
@@ -116,14 +173,29 @@ module HTTP3
       streams
     end
 
-    # Clear all streams from the scheduler
+    # Removes all queued streams from the scheduler.
+    #
+    # ```
+    # scheduler.clear
+    # scheduler.empty? # => true
+    # ```
     def clear
       @queues.each_value(&.clear)
       @stream_order.clear
     end
 
-    # Round-robin scheduling for incremental streams
-    # This allows interleaving of incremental streams at the same priority level
+    # Removes and returns the next stream, preferring round-robin interleaving
+    # among incremental streams when multiple incremental streams share the
+    # highest active urgency level.
+    #
+    # Callers should re-enqueue the returned stream if it still has more data
+    # to send.
+    #
+    # ```
+    # if stream = scheduler.dequeue_with_interleaving
+    #   # send one chunk, then re-enqueue if unfinished
+    # end
+    # ```
     def dequeue_with_interleaving : Stream?
       # Find the highest priority level with streams
       8.times do |urgency|

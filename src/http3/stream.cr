@@ -12,35 +12,74 @@ module HTTP3
   class Connection
   end
 
-  # HTTP/3 Stream
+  # HTTP/3 bidirectional request/response stream (RFC 9114 Section 4.1).
   #
-  # Wraps a QUIC stream and handles HTTP/3 framing.
-  # Used for request/response streams.
+  # Wraps a `QUIC::Stream` (or `StreamProtocol` test double) and handles
+  # HTTP/3 `HEADERS` and `DATA` framing, QPACK header compression/decompression,
+  # RFC 9114 stream state transitions, Content-Length validation, trailers,
+  # RFC 9218 stream priority, and RFC 9297 HTTP/3 datagrams.
+  #
+  # ```
+  # stream = connection.create_request_stream
+  # stream.send_headers(HTTP::Headers{
+  #   ":method"    => "GET",
+  #   ":scheme"    => "https",
+  #   ":authority" => "example.com",
+  #   ":path"      => "/",
+  # })
+  # stream.finish
+  # response_headers = stream.read_headers
+  # ```
   class Stream
+    # Structured logger for HTTP/3 stream events.
+    #
+    # ```
+    # HTTP3::Stream::Log.debug { "Reading frame" }
+    # ```
     Log = ::Log.for(self)
 
-    # Type alias for stream types - supports both mock and real QUIC streams
+    # Union type for underlying QUIC streams accepted by `HTTP3::Stream`,
+    # supporting both production `QUIC::Stream` and `StreamProtocol` test doubles.
+    #
+    # ```
+    # stream : HTTP3::Stream::AnyStream = quic_stream
+    # ```
     alias AnyStream = StreamProtocol | QUIC::Stream
 
-    # Stream state machine (RFC 9114 Section 6.1)
+    # HTTP/3 stream lifecycle state machine (RFC 9114 Section 6.1).
+    #
+    # ```
+    # stream.state # => HTTP3::Stream::State::Idle
+    # ```
     enum State
-      # Initial state - stream created but no frames sent/received
+      # Initial state: stream created with no frames sent or received yet.
       Idle
 
-      # Headers sent/received but stream not yet finished
+      # Active state: headers have been sent or received and neither side has closed.
       Open
 
-      # Local side sent FIN (half-closed local)
+      # Local side sent FIN; remote side may still send frames.
       HalfClosedLocal
 
-      # Remote side sent FIN (half-closed remote)
+      # Remote side sent FIN; local side may still send frames.
       HalfClosedRemote
 
-      # Both sides finished - stream fully closed
+      # Both sides have finished; no further frames may be sent or received.
       Closed
     end
 
+    # The parent `HTTP3::Connection` that owns this stream.
+    #
+    # ```
+    # stream.connection # => connection
+    # ```
     getter connection : Connection
+
+    # The underlying QUIC stream (or `StreamProtocol` test double).
+    #
+    # ```
+    # stream.quic_stream.id # => 0_u64
+    # ```
     getter quic_stream : AnyStream
 
     # Stream state (RFC 9114 Section 6.1)
@@ -63,19 +102,33 @@ module HTTP3
     @expected_content_length : UInt64? = nil
     @received_body_bytes : UInt64 = 0_u64
 
-    # Priority (RFC 9218)
+    # The RFC 9218 `Priority` assigned to this stream.
+    #
+    # ```
+    # stream.priority = HTTP3::Priority.new(1_u8, true)
+    # stream.priority.urgency # => 1_u8
+    # ```
     property priority : Priority
 
     # Datagram support (RFC 9297)
     @datagram_buffer : Array(Bytes)
 
+    # Creates a new `HTTP3::Stream` bound to `connection` and `quic_stream`.
+    #
+    # ```
+    # stream = HTTP3::Stream.new(connection, quic_stream)
+    # ```
     def initialize(@connection : Connection, @quic_stream : AnyStream)
       @frame_buffer = IO::Memory.new
       @priority = Priority.new
       @datagram_buffer = [] of Bytes
     end
 
-    # Get current stream state
+    # Returns the current `State` of this stream.
+    #
+    # ```
+    # stream.state # => HTTP3::Stream::State::Idle
+    # ```
     def state : State
       @state
     end
@@ -141,7 +194,16 @@ module HTTP3
       end
     end
 
-    # Read headers from the stream (reads HEADERS frame)
+    # Reads and QPACK-decodes the initial `HEADERS` frame on this stream.
+    #
+    # Transitions the stream from `State::Idle` to `State::Open`. Raises
+    # `HTTP3::Exception` if a `DATA` frame arrives before `HEADERS`, if headers
+    # were already received, or if validation/decompression fails.
+    #
+    # ```
+    # headers = stream.read_headers
+    # headers[":method"]? # => "GET"
+    # ```
     def read_headers : HTTP::Headers
       # Validate we can receive frames
       validate_can_receive_frames
@@ -180,7 +242,19 @@ module HTTP3
     @pending_trailers_payload : Bytes? = nil
     @frame_buffer_pos : Int64 = 0_i64
 
-    # Read data from the stream (reads DATA frames)
+    # Reads the next `DATA` frame payload from this stream.
+    #
+    # Returns `Bytes` for a `DATA` frame, or `nil` when a trailing `HEADERS`
+    # frame or other non-data frame is encountered (buffering trailers for
+    # `#read_trailers`). Raises `IO::EOFError` when the stream ends, or
+    # `HTTP3::Exception` (`Error::MESSAGE_ERROR`) if received bytes exceed
+    # `Content-Length`.
+    #
+    # ```
+    # while chunk = stream.read_data
+    #   body_io.write(chunk)
+    # end
+    # ```
     def read_data : Bytes?
       frame_type_value, frame_length, payload_io = read_frame
 
@@ -211,8 +285,15 @@ module HTTP3
       end
     end
 
-    # Read trailers from the stream (reads trailing HEADERS frame)
-    # RFC 9114 Section 4.1.2: Trailers are carried in a second HEADERS frame
+    # Reads and validates trailing headers (a second `HEADERS` frame after
+    # `DATA` frames per RFC 9114 Section 4.1.2), or returns `nil` if no
+    # trailers were sent before EOF.
+    #
+    # ```
+    # if trailers = stream.read_trailers
+    #   puts trailers["x-checksum"]?
+    # end
+    # ```
     def read_trailers : HTTP::Headers?
       return nil unless @headers_received
       return nil if @trailers_received
@@ -248,7 +329,16 @@ module HTTP3
       end
     end
 
-    # Send headers on the stream (sends HEADERS frame)
+    # QPACK-encodes and sends `headers` in a `HEADERS` frame on this stream.
+    #
+    # Validates request/response headers via `HeaderValidator` unless
+    # `validate: false` is passed, writes any generated QPACK encoder
+    # instructions to the connection's encoder stream, and transitions the
+    # stream to `State::Open`.
+    #
+    # ```
+    # stream.send_headers(HTTP::Headers{":status" => "200", "content-type" => "text/plain"})
+    # ```
     def send_headers(headers : HTTP::Headers, validate : Bool = true)
       # Validate we can send frames
       validate_can_send_frames
@@ -294,7 +384,14 @@ module HTTP3
       Log.debug { "Sent HEADERS on stream #{@quic_stream.id}" }
     end
 
-    # Send data on the stream (sends DATA frame)
+    # Sends `data` wrapped in an HTTP/3 `DATA` frame on this stream.
+    #
+    # Pass `fin: true` to close the write side of the stream immediately after
+    # writing this frame.
+    #
+    # ```
+    # stream.send_data("Hello, HTTP/3!".to_slice, fin: true)
+    # ```
     def send_data(data : Bytes, fin : Bool = false)
       data_frame = DataFrame.new(data)
       encoded = data_frame.encode
@@ -311,9 +408,13 @@ module HTTP3
       Log.debug { "Sent DATA (#{data.size} bytes) on stream #{@quic_stream.id}" }
     end
 
-    # Send trailers on the stream (sends trailing HEADERS frame)
-    # RFC 9114 Section 4.1.2: Trailers are carried in a second HEADERS frame
-    # Must be called after send_headers and send_data
+    # Validates, QPACK-encodes, and sends `trailers` as a trailing `HEADERS`
+    # frame (RFC 9114 Section 4.1.2). Must be called after `#send_headers`.
+    #
+    # ```
+    # stream.send_trailers(HTTP::Headers{"x-digest" => "abc123"})
+    # stream.finish
+    # ```
     def send_trailers(trailers : HTTP::Headers)
       # Validate we can send frames
       validate_can_send_frames
@@ -351,7 +452,11 @@ module HTTP3
       Log.debug { "Sent trailers on stream #{@quic_stream.id}" }
     end
 
-    # Finish the stream (send FIN)
+    # Finishes the local write side of this stream (sends QUIC FIN) and updates `#state`.
+    #
+    # ```
+    # stream.finish
+    # ```
     def finish
       @quic_stream.finish
 
@@ -364,23 +469,35 @@ module HTTP3
       end
     end
 
-    # Close the stream with an error code
+    # Abruptly closes/resets this stream with the given `HTTP3::Error` code.
     #
-    # Uses per-stream error codes for application-level errors
-    # Assumes QUIC::Stream supports close(error_code: UInt64)
+    # ```
+    # stream.close_with_error(HTTP3::Error::REQUEST_CANCELLED)
+    # ```
     def close_with_error(error : HTTP3::Error)
       @quic_stream.close(error_code: error.to_u64)
       Log.debug { "Closed stream #{@quic_stream.id} with error 0x#{error.to_u64.to_s(16)}" }
     end
 
-    # Check if stream is finished
+    # Returns `true` if both the read and write sides of the underlying QUIC
+    # stream have finished.
+    #
+    # ```
+    # stream.finished? # => false
+    # ```
     def finished? : Bool
       @quic_stream.finished_reading? && @quic_stream.finished_writing?
     end
 
-    # Validate message completeness when stream finishes
-    # RFC 9114 Section 4.1.2: Stream closure must not truncate message
-    # Should be called when stream receives FIN
+    # Validates message completeness when the remote side closes the stream
+    # (RFC 9114 Section 4.1.2) and transitions `#state` accordingly.
+    #
+    # Raises `HTTP3::Exception` (`Error::REQUEST_INCOMPLETE`) if headers were
+    # never received or fewer bytes than `Content-Length` arrived.
+    #
+    # ```
+    # stream.validate_completion
+    # ```
     def validate_completion
       # RFC 9114 Section 8.1: H3_REQUEST_INCOMPLETE if stream ends prematurely
       unless @headers_received
@@ -412,6 +529,12 @@ module HTTP3
       @frame_buffer.write(bytes)
     end
 
+    # Frame type identifiers that are forbidden on HTTP/3 request streams
+    # (control-stream-only frames and reserved HTTP/2 frame types).
+    #
+    # ```
+    # HTTP3::Stream::FORBIDDEN_REQUEST_STREAM_FRAMES.includes?(HTTP3::FrameType::SETTINGS.value) # => true
+    # ```
     FORBIDDEN_REQUEST_STREAM_FRAMES = Set{
       FrameType::SETTINGS.value,
       FrameType::GOAWAY.value,
@@ -596,8 +719,12 @@ module HTTP3
       end
     end
 
-    # Send Stream Cancellation decoder instruction
-    # Should be called when a stream is reset/cancelled (RFC 9204 Section 4.4.2)
+    # Sends a QPACK Stream Cancellation instruction for this stream on the
+    # connection's decoder stream (RFC 9204 Section 4.4.2).
+    #
+    # ```
+    # stream.send_stream_cancellation
+    # ```
     def send_stream_cancellation
       # Generate Stream Cancellation instruction for this stream
       instruction = @connection.qpack_decoder.stream_cancellation(@quic_stream.id)
@@ -609,18 +736,32 @@ module HTTP3
       end
     end
 
-    # Send a datagram on this stream (RFC 9297)
+    # Sends an HTTP/3 datagram `payload` associated with this stream (RFC 9297).
+    #
+    # ```
+    # stream.send_datagram("ping".to_slice)
+    # ```
     def send_datagram(payload : Bytes)
       @connection.send_datagram(@quic_stream.id, payload)
     end
 
-    # Receive a datagram (called by connection)
+    # Enqueues an incoming HTTP/3 datagram `payload` delivered by `Connection`.
+    #
+    # ```
+    # stream.receive_datagram("pong".to_slice)
+    # ```
     def receive_datagram(payload : Bytes)
       @datagram_buffer << payload
     end
 
-    # Read a datagram from the buffer (non-blocking)
-    # Returns nil if no datagrams are available
+    # Pops and returns the next buffered HTTP/3 datagram for this stream,
+    # or `nil` if the buffer is empty (non-blocking).
+    #
+    # ```
+    # if dgram = stream.read_datagram
+    #   puts String.new(dgram)
+    # end
+    # ```
     def read_datagram : Bytes?
       @datagram_buffer.shift?
     end

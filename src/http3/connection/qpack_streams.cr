@@ -266,9 +266,13 @@ module HTTP3
       value
     end
 
-    # Send Insert Count Increment decoder instruction if needed
-    # This informs the encoder about dynamic table entries we've acknowledged
-    # Should be called periodically after processing headers (RFC 9204 Section 4.4.3)
+    # Sends a QPACK Insert Count Increment instruction on the local decoder
+    # stream if new dynamic table insertions have been acknowledged since the
+    # last increment (RFC 9204 Section 4.4.3).
+    #
+    # ```
+    # conn.send_insert_count_increment_if_needed
+    # ```
     def send_insert_count_increment_if_needed
       current_known = @qpack_decoder.known_received_count
       increment = current_known - @last_sent_known_received_count

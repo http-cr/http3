@@ -1,19 +1,36 @@
-# Variable-length integer encoding/decoding as defined in RFC 9000 Section 16
-#
-# QUIC variable-length integers can represent values from 0 to 2^62-1.
-# The encoding uses the first two bits to indicate the total length:
-#
-# - 00xxxxxx -> 1 byte  (6 bits of data,  max:         63)
-# - 01xxxxxx -> 2 bytes (14 bits of data, max:     16,383)
-# - 10xxxxxx -> 4 bytes (30 bits of data, max:  1,073,741,823)
-# - 11xxxxxx -> 8 bytes (62 bits of data, max:  4,611,686,018,427,387,903)
-
 module HTTP3
+  # Variable-length integer encoding and decoding as defined in RFC 9000 Section 16.
+  #
+  # QUIC variable-length integers represent unsigned values from `0` to `2^62 - 1`
+  # using the two most-significant bits of the first byte to indicate total width:
+  #
+  # - `00xxxxxx` -> 1 byte  (6 bits,  max `63`)
+  # - `01xxxxxx` -> 2 bytes (14 bits, max `16_383`)
+  # - `10xxxxxx` -> 4 bytes (30 bits, max `1_073_741_823`)
+  # - `11xxxxxx` -> 8 bytes (62 bits, max `4_611_686_018_427_387_903`)
+  #
+  # ```
+  # bytes = HTTP3::VarInt.encode(15_293_u64)
+  # HTTP3::VarInt.decode(bytes)    # => 15_293_u64
+  # HTTP3::VarInt.size(15_293_u64) # => 2
+  # ```
   module VarInt
-    # Maximum value that can be encoded (2^62 - 1)
+    # Maximum value that can be encoded as a QUIC variable-length integer (`2^62 - 1`).
+    #
+    # ```
+    # HTTP3::VarInt::MAX_VALUE # => 4_611_686_018_427_387_903_u64
+    # ```
     MAX_VALUE = 4_611_686_018_427_387_903_u64
 
-    # Encode a variable-length integer to an IO
+    # Encodes a `UInt64` variable-length integer and writes it to `io`.
+    #
+    # Raises `ArgumentError` if `value` exceeds `MAX_VALUE`.
+    #
+    # ```
+    # io = IO::Memory.new
+    # HTTP3::VarInt.encode(io, 37_u64)
+    # io.to_slice # => Bytes[0x25]
+    # ```
     def self.encode(io : IO, value : UInt64) : Nil
       raise ArgumentError.new("Value #{value} exceeds maximum #{MAX_VALUE}") if value > MAX_VALUE
 
@@ -43,21 +60,39 @@ module HTTP3
       end
     end
 
-    # Encode a variable-length integer to a Bytes
+    # Encodes a `UInt64` variable-length integer and returns the resulting `Bytes`.
+    #
+    # Raises `ArgumentError` if `value` exceeds `MAX_VALUE`.
+    #
+    # ```
+    # HTTP3::VarInt.encode(494_878_333_u64) # => Bytes[0x9d, 0x7f, 0x3e, 0x7d]
+    # ```
     def self.encode(value : UInt64) : Bytes
       io = IO::Memory.new
       encode(io, value)
       io.to_slice
     end
 
-    # Decode a variable-length integer from Bytes
+    # Decodes a variable-length integer from `bytes`.
+    #
+    # Raises `IO::EOFError` if `bytes` does not contain enough data.
+    #
+    # ```
+    # HTTP3::VarInt.decode(Bytes[0x7b, 0xbd]) # => 15_293_u64
+    # ```
     def self.decode(bytes : Bytes) : UInt64
       io = IO::Memory.new(bytes, writable: false)
       decode(io)
     end
 
-    # Decode a variable-length integer from an IO or stream
-    # Returns the decoded value
+    # Decodes a variable-length integer from an `IO` or stream-like object.
+    #
+    # Raises `IO::EOFError` if the stream ends before all required bytes are read.
+    #
+    # ```
+    # io = IO::Memory.new(Bytes[0x25])
+    # HTTP3::VarInt.decode(io) # => 37_u64
+    # ```
     def self.decode(io) : UInt64
       first_byte = io.read_byte
       raise IO::EOFError.new("Unexpected end of stream") if first_byte.nil?
@@ -99,7 +134,15 @@ module HTTP3
       end
     end
 
-    # Calculate the encoded size of a value without actually encoding it
+    # Returns the encoded byte length (`1`, `2`, `4`, or `8`) of `value`
+    # without allocating or writing bytes.
+    #
+    # Raises `ArgumentError` if `value` exceeds `MAX_VALUE`.
+    #
+    # ```
+    # HTTP3::VarInt.size(63_u64) # => 1
+    # HTTP3::VarInt.size(64_u64) # => 2
+    # ```
     def self.size(value : UInt64) : Int32
       raise ArgumentError.new("Value #{value} exceeds maximum #{MAX_VALUE}") if value > MAX_VALUE
 
@@ -114,8 +157,17 @@ module HTTP3
       end
     end
 
-    # Read the size of the next varint without consuming it
-    # Returns the number of bytes the varint will occupy
+    # Peeks at the next variable-length integer in a seekable `io` and returns
+    # its encoded byte length (`1`, `2`, `4`, `8`, or `0` on EOF) without
+    # advancing `io.pos`.
+    #
+    # Raises if `io` is not seekable (`pos` / `pos=`).
+    #
+    # ```
+    # io = IO::Memory.new(Bytes[0x7b, 0xbd])
+    # HTTP3::VarInt.peek_size(io) # => 2
+    # io.pos                      # => 0
+    # ```
     def self.peek_size(io : IO) : Int32
       first_byte = io.read_byte
       return 0 if first_byte.nil?
