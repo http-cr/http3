@@ -31,6 +31,7 @@ module HTTP3
   # response_headers = stream.read_headers
   # ```
   class Stream
+    # :nodoc:
     # Structured logger for HTTP/3 stream events.
     #
     # ```
@@ -38,6 +39,7 @@ module HTTP3
     # ```
     Log = ::Log.for(self)
 
+    # :nodoc:
     # Union type for underlying QUIC streams accepted by `HTTP3::Stream`,
     # supporting both production `QUIC::Stream` and `StreamProtocol` test doubles.
     #
@@ -528,7 +530,7 @@ module HTTP3
     # ```
     # HTTP3::Stream::FORBIDDEN_REQUEST_STREAM_FRAMES.includes?(HTTP3::FrameType::SETTINGS.value) # => true
     # ```
-    FORBIDDEN_REQUEST_STREAM_FRAMES = Set{
+    private FORBIDDEN_REQUEST_STREAM_FRAMES = Set{
       FrameType::SETTINGS.value,
       FrameType::GOAWAY.value,
       FrameType::MAX_PUSH_ID.value,

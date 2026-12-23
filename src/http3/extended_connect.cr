@@ -15,6 +15,7 @@ module HTTP3
   # end
   # ```
   class ExtendedConnectHandler
+    # :nodoc:
     # Structured logger for Extended CONNECT dispatch.
     #
     # ```

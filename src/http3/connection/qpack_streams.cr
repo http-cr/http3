@@ -270,6 +270,7 @@ module HTTP3
       value
     end
 
+    # :nodoc:
     # Sends a QPACK Insert Count Increment instruction on the local decoder
     # stream if new dynamic table insertions have been acknowledged since the
     # last increment (RFC 9204 Section 4.4.3).

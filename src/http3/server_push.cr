@@ -13,6 +13,7 @@ module HTTP3
   # pushed = push_manager.auto_push(connection, request_stream, "/")
   # ```
   class ServerPushManager
+    # :nodoc:
     # Structured logger for server push activity.
     #
     # ```

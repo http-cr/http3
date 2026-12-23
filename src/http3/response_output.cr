@@ -2,6 +2,7 @@ require "http/headers"
 
 module HTTP3
   class Stream
+    # :nodoc:
     # Write-only `IO` adapter that wraps an `HTTP3::Stream` as the output sink
     # for `HTTP::Server::Response`, translating writes into HTTP/3 `DATA` frames
     # and `#close` into stream FIN.

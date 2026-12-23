@@ -17,6 +17,7 @@ module HTTP3
   # session.close(0_u32, "done")
   # ```
   class WebTransportSession
+    # :nodoc:
     # Structured logger for WebTransport session lifecycle events.
     #
     # ```
@@ -85,6 +86,7 @@ module HTTP3
       @connection.register_webtransport_session(self)
     end
 
+    # :nodoc:
     # Dispatches an incoming peer-initiated bidirectional WebTransport stream
     # (after the `0x41` + `session_id` prefix has been consumed) to `#on_bidi_stream`.
     #
@@ -96,6 +98,7 @@ module HTTP3
       @on_bidi_stream.try(&.call(quic_stream))
     end
 
+    # :nodoc:
     # Dispatches an incoming peer-initiated unidirectional WebTransport stream
     # (after the `0x54` + `session_id` prefix has been consumed) to `#on_uni_stream`.
     #

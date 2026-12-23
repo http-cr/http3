@@ -24,6 +24,7 @@ module HTTP3
   # server.listen
   # ```
   class MultiSessionServer
+    # :nodoc:
     # Structured logger for multi-session server lifecycle and packet routing.
     #
     # ```
@@ -31,6 +32,7 @@ module HTTP3
     # ```
     Log = ::Log.for(self)
 
+    # :nodoc:
     # Per-client session state tracked by `MultiSessionServer`.
     #
     # ```
@@ -256,7 +258,7 @@ module HTTP3
     # ```
     # HTTP3::MultiSessionServer::SERVER_SCID_LEN # => 16
     # ```
-    SERVER_SCID_LEN = 16
+    private SERVER_SCID_LEN = 16
 
     private def process_datagram
       # Receive datagram from any client

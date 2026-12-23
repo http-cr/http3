@@ -2,6 +2,7 @@ require "../varint"
 require "./frame_type"
 
 module HTTP3
+  # :nodoc:
   # Structured logger for the `HTTP3` module.
   #
   # ```

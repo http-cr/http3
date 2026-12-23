@@ -26,6 +26,7 @@ module HTTP3
   # headers = stream.read_headers
   # ```
   class Connection
+    # :nodoc:
     # Structured logger for HTTP/3 connection events.
     #
     # ```
@@ -33,6 +34,7 @@ module HTTP3
     # ```
     Log = ::Log.for(self)
 
+    # :nodoc:
     # Union type for underlying QUIC streams accepted by `Connection`,
     # supporting both production `QUIC::Stream` and `StreamProtocol` test doubles.
     #
@@ -687,7 +689,7 @@ module HTTP3
     # ```
     # HTTP3::Connection::ERROR_PRIORITIES[HTTP3::Error::MISSING_SETTINGS] # => 100
     # ```
-    ERROR_PRIORITIES = {
+    private ERROR_PRIORITIES = {
       Error::MISSING_SETTINGS           => 100,
       Error::SETTINGS_ERROR             => 95,
       Error::MESSAGE_ERROR              => 90,
@@ -719,6 +721,7 @@ module HTTP3
       @error_mutex.synchronize { !@last_error.nil? }
     end
 
+    # :nodoc:
     # Test helper that simulates receiving a `MAX_PUSH_ID` frame with `push_id`
     # from the peer, enabling server push in unit tests.
     #

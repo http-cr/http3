@@ -16,6 +16,7 @@ module HTTP3
   # HTTP3::HeaderValidator.validate_request_headers(headers)
   # ```
   module HeaderValidator
+    # :nodoc:
     # Structured logger for header validation diagnostics.
     #
     # ```
@@ -23,6 +24,7 @@ module HTTP3
     # ```
     Log = ::Log.for("http3.header_validator")
 
+    # :nodoc:
     # Connection-specific header names that MUST NOT appear in HTTP/3
     # (RFC 9114 Section 4.2).
     #
@@ -43,14 +45,14 @@ module HTTP3
     # ```
     # "content-type" =~ HTTP3::HeaderValidator::VALID_FIELD_NAME_CHARS # => 0
     # ```
-    VALID_FIELD_NAME_CHARS = /^[:a-z0-9!#$%&'*+\-.^_`|~]+$/
+    private VALID_FIELD_NAME_CHARS = /^[:a-z0-9!#$%&'*+\-.^_`|~]+$/
 
     # Allowed request pseudo-header names (RFC 9114 Section 4.1.1 and RFC 9220).
     #
     # ```
     # HTTP3::HeaderValidator::VALID_REQUEST_PSEUDO_HEADERS.includes?(":method") # => true
     # ```
-    VALID_REQUEST_PSEUDO_HEADERS = [":method", ":scheme", ":authority", ":path", ":protocol"]
+    private VALID_REQUEST_PSEUDO_HEADERS = [":method", ":scheme", ":authority", ":path", ":protocol"]
 
     # Validates HTTP/3 request headers (RFC 9114 Section 4.1.1 and RFC 9220).
     #

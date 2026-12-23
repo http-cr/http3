@@ -1,4 +1,5 @@
 module HTTP3
+  # :nodoc:
   # An `IO` wrapper that replays a pre-read byte buffer before delegating
   # subsequent reads to an underlying `IO`.
   #

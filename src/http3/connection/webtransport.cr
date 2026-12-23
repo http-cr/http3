@@ -1,5 +1,6 @@
 module HTTP3
   class Connection
+    # :nodoc:
     # Registers an active `WebTransportSession` on this connection so incoming
     # WebTransport bidirectional/unidirectional streams can be routed to it.
     #
@@ -10,6 +11,7 @@ module HTTP3
       @webtransport_sessions[session.session_id] = session
     end
 
+    # :nodoc:
     # Unregisters the `WebTransportSession` identified by `session_id`.
     #
     # ```

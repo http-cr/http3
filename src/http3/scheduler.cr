@@ -13,6 +13,7 @@ module HTTP3
   # next_stream = scheduler.dequeue
   # ```
   class Scheduler
+    # :nodoc:
     # Structured logger for stream scheduling diagnostics.
     #
     # ```

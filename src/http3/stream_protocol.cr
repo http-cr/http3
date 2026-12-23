@@ -1,4 +1,5 @@
 module HTTP3
+  # :nodoc:
   # Abstract interface for QUIC-like streams usable by HTTP/3.
   #
   # Both `QUIC::Stream` and test doubles (such as mock streams) can include
@@ -92,6 +93,7 @@ module HTTP3
     abstract def close(error_code : UInt64)
   end
 
+  # :nodoc:
   # Abstract interface for QUIC-like sessions usable by HTTP/3.
   #
   # ```

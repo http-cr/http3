@@ -144,7 +144,7 @@ module HTTP3
   # ```
   # HTTP3::ERROR_NAMES[HTTP3::Error::NO_ERROR] # => "H3_NO_ERROR"
   # ```
-  ERROR_NAMES = {
+  private ERROR_NAMES = {
     Error::NO_ERROR                   => "H3_NO_ERROR",
     Error::GENERAL_PROTOCOL_ERROR     => "H3_GENERAL_PROTOCOL_ERROR",
     Error::INTERNAL_ERROR             => "H3_INTERNAL_ERROR",
@@ -172,7 +172,7 @@ module HTTP3
   # ```
   # HTTP3::ERROR_DESCRIPTIONS[HTTP3::Error::FRAME_ERROR] # => "Frame layout or size error"
   # ```
-  ERROR_DESCRIPTIONS = {
+  private ERROR_DESCRIPTIONS = {
     Error::NO_ERROR                   => "No error",
     Error::GENERAL_PROTOCOL_ERROR     => "General protocol error",
     Error::INTERNAL_ERROR             => "Internal error",
