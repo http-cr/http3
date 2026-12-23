@@ -71,7 +71,11 @@ module HTTP3
       # Apply settings to QPACK encoder/decoder
       peer_settings = settings.as_settings
       if capacity = peer_settings.qpack_max_table_capacity
-        @qpack_encoder.dynamic_table.update_max_size(capacity.to_i32)
+        instruction = @qpack_encoder.update_dynamic_table_size(capacity.to_i32)
+        if (enc_stream = @encoder_stream) && !instruction.empty?
+          enc_stream.write(instruction)
+          enc_stream.flush
+        end
         Log.debug { "Applied QPACK max table capacity: #{capacity}" }
       end
 
@@ -103,7 +107,20 @@ module HTTP3
 
         io = IO::Memory.new(buffer[0, bytes_read], writable: false)
         while io.pos < io.size
-          frame_type_value, frame_length, payload_io = Frame.decode_header(io)
+          frame_type_value = VarInt.decode(io)
+          frame_length = VarInt.decode(io)
+
+          if FrameType.from_value?(frame_type_value).nil?
+            # RFC 9114 Section 7.2.8: Unknown frame types MUST be ignored, however long,
+            # without buffering the payload.
+            skip_unknown_frame_payload(io, quic_stream, frame_length, buffer)
+            next
+          end
+
+          Frame.validate_length(frame_length)
+          payload = Bytes.new(frame_length.to_i32)
+          io.read_fully(payload) if frame_length > 0
+          payload_io = IO::Memory.new(payload, writable: false)
           process_control_frame(frame_type_value, frame_length, payload_io)
         end
       end
@@ -113,6 +130,29 @@ module HTTP3
     rescue ex
       Log.error(exception: ex) { "Error processing control stream" }
       check_and_close_on_critical_stream_error(quic_stream.id)
+    end
+
+    private def skip_unknown_frame_payload(io : IO::Memory, quic_stream : AnyStream, frame_length : UInt64, scratch : Bytes) : Nil
+      remaining = frame_length
+      buffered = (io.size - io.pos).to_u64
+      if buffered > 0
+        consume = Math.min(remaining, buffered)
+        io.pos += consume.to_i32
+        remaining -= consume
+      end
+
+      while remaining > 0 && !@closing
+        to_read = Math.min(remaining, scratch.size.to_u64).to_i32
+        read_bytes = quic_stream.read(scratch[0, to_read])
+        if read_bytes == 0
+          unless quic_stream.finished_reading?
+            sleep 1.millisecond
+            next
+          end
+          raise_critical_stream_closed("Control stream closed")
+        end
+        remaining -= read_bytes.to_u64
+      end
     end
 
     private def process_control_frame(frame_type_value : UInt64, frame_length : UInt64, payload_io : IO)

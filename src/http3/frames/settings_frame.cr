@@ -131,6 +131,10 @@ module HTTP3
         id = VarInt.decode(payload_io)
         value = VarInt.decode(payload_io)
 
+        if payload_io.pos > end_pos
+          raise HTTP3::Exception.new(HTTP3::Error::FRAME_ERROR, "SETTINGS frame truncated mid-parameter")
+        end
+
         # Check for forbidden settings from HTTP/2
         if id == 0x00 || (id >= 0x02 && id <= 0x05)
           raise HTTP3::Exception.new(HTTP3::Error::SETTINGS_ERROR, "Forbidden HTTP/2 setting: 0x#{id.to_s(16)}")
@@ -145,6 +149,8 @@ module HTTP3
       end
 
       SettingsFrame.new(settings)
+    rescue ex : IO::EOFError
+      raise HTTP3::Exception.new(HTTP3::Error::FRAME_ERROR, "SETTINGS frame truncated mid-parameter: #{ex.message}")
     end
   end
 end

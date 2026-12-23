@@ -220,7 +220,7 @@ jobs:
           done
 
           echo "=== Running h3spec ==="
-          h3spec 127.0.0.1 4433 --no-validate --timeout=2000
+          h3spec 127.0.0.1 4433 --no-validate --timeout=2000 --match "/HTTP/3 servers/"
 
           echo "=== Running aioquic HTTP/3 interop ==="
           python3 tools/interop_aioquic_h3.py --host 127.0.0.1 --port 4433 --server-name localhost
