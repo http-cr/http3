@@ -71,10 +71,13 @@ module HTTP3
       # Apply settings to QPACK encoder/decoder
       peer_settings = settings.as_settings
       if capacity = peer_settings.qpack_max_table_capacity
-        instruction = @qpack_encoder.update_dynamic_table_size(capacity.to_i32)
-        if (enc_stream = @encoder_stream) && !instruction.empty?
-          enc_stream.write(instruction)
-          enc_stream.flush
+        if capacity > 0
+          cap_i32 = Math.min(capacity, 65536_u64).to_i32
+          @qpack_encoder = QPACK::Encoder.new(max_table_size: cap_i32)
+          instruction = @qpack_encoder.update_dynamic_table_size(cap_i32)
+          if (enc_stream = @encoder_stream) && !instruction.empty?
+            enc_stream.write(instruction)
+          end
         end
         Log.debug { "Applied QPACK max table capacity: #{capacity}" }
       end
@@ -109,6 +112,8 @@ module HTTP3
         while io.pos < io.size
           frame_type_value = VarInt.decode(io)
           frame_length = VarInt.decode(io)
+
+          validate_control_frame_allowed(frame_type_value)
 
           if FrameType.from_value?(frame_type_value).nil?
             # RFC 9114 Section 7.2.8: Unknown frame types MUST be ignored, however long,
@@ -173,11 +178,6 @@ module HTTP3
         handle_origin(OriginFrame.decode(payload_io, frame_length))
       when FrameType::PUSH_PRIORITY_UPDATE.value
         handle_push_priority_update(PushPriorityUpdateFrame.decode(payload_io, frame_length))
-      when 0x02, 0x06, 0x08, 0x09
-        error = HTTP3::Exception.new(HTTP3::Error::FRAME_UNEXPECTED,
-          "Reserved HTTP/2 frame type 0x#{frame_type_value.to_s(16)} received")
-        set_error(error)
-        raise error
       else
         Log.warn { "Unexpected frame type 0x#{frame_type_value.to_s(16)} on control stream, ignoring" }
       end
@@ -198,6 +198,13 @@ module HTTP3
          frame_type_value == FrameType::PUSH_PROMISE.value
         error = HTTP3::Exception.new(HTTP3::Error::FRAME_UNEXPECTED,
           "Frame type 0x#{frame_type_value.to_s(16)} not allowed on control stream")
+        set_error(error)
+        raise error
+      end
+
+      if frame_type_value == 0x02 || frame_type_value == 0x06 || frame_type_value == 0x08 || frame_type_value == 0x09
+        error = HTTP3::Exception.new(HTTP3::Error::FRAME_UNEXPECTED,
+          "Reserved HTTP/2 frame type 0x#{frame_type_value.to_s(16)} received")
         set_error(error)
         raise error
       end
