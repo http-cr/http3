@@ -381,7 +381,14 @@ module HTTP3
         handle_peer_qpack_encoder_stream(quic_stream)
       when 0x03 # QPACK decoder stream
         handle_peer_qpack_decoder_stream(quic_stream)
-      when 0x01 # Push stream (RFC 9114 Section 4.6)
+      when 0x01 # Push stream (RFC 9114 Section 4.6 / 6.2.2)
+        if @role == Role::Server
+          error = HTTP3::Exception.new(HTTP3::Error::STREAM_CREATION_ERROR,
+            "Client MUST NOT open a push stream")
+          set_error(error)
+          close(error.error_code)
+          return
+        end
         spawn process_push_stream(quic_stream)
       when 0x54 # WebTransport unidirectional stream (draft-ietf-webtrans-http3)
         handle_webtransport_uni_stream(quic_stream)

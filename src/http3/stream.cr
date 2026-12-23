@@ -220,6 +220,10 @@ module HTTP3
         when FrameType::DATA.value
           # DATA before HEADERS is a protocol error
           raise HTTP3::Exception.new(HTTP3::Error::FRAME_UNEXPECTED, "DATA frame before HEADERS")
+        when FrameType::PUSH_PROMISE.value
+          if @connection.role == Connection::Role::Server
+            raise HTTP3::Exception.new(HTTP3::Error::FRAME_UNEXPECTED, "PUSH_PROMISE frame not allowed from client")
+          end
         else
           # Skip other frames (unknown frames per RFC 9114 Section 9)
           Log.warn { "Skipping unexpected frame type 0x#{frame_type_value.to_s(16)} on request stream" }
@@ -267,6 +271,11 @@ module HTTP3
       when FrameType::HEADERS.value
         headers_frame = HeadersFrame.decode(payload_io, frame_length)
         @pending_trailers_payload = headers_frame.encoded_headers
+        nil
+      when FrameType::PUSH_PROMISE.value
+        if @connection.role == Connection::Role::Server
+          raise HTTP3::Exception.new(HTTP3::Error::FRAME_UNEXPECTED, "PUSH_PROMISE frame not allowed from client")
+        end
         nil
       end
     end

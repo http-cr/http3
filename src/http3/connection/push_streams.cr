@@ -100,6 +100,15 @@ module HTTP3
     private def handle_cancel_push(frame : CancelPushFrame)
       push_id = frame.push_id
 
+      # RFC 9114 Section 7.2.3: Server MUST treat CANCEL_PUSH referencing a push ID
+      # greater than or equal to MAX_PUSH_ID (or when no MAX_PUSH_ID was received) as H3_ID_ERROR.
+      if @role == Role::Server && (!@received_max_push_id || push_id >= @max_push_id)
+        error = HTTP3::Exception.new(HTTP3::Error::ID_ERROR,
+          "CANCEL_PUSH references disallowed push ID #{push_id}")
+        set_error(error)
+        raise error
+      end
+
       # Mark this push ID as cancelled
       @cancelled_push_ids.add(push_id)
 

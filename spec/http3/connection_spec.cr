@@ -665,6 +665,9 @@ describe HTTP3::Connection do
       # SETTINGS frame (required first)
       settings = HTTP3::SettingsFrame.new
       io.write(settings.encode)
+      # MAX_PUSH_ID frame (client must allow push ID 5 before cancelling it per RFC 9114 §7.2.3)
+      max_push_id = HTTP3::MaxPushIdFrame.new(10_u64)
+      io.write(max_push_id.encode)
       # CANCEL_PUSH frame
       cancel_push = HTTP3::CancelPushFrame.new(5_u64)
       io.write(cancel_push.encode)

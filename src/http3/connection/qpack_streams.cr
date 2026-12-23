@@ -149,7 +149,11 @@ module HTTP3
       handle_critical_stream_http3_error(ex)
     rescue ex : QPACK::EncoderStreamError | OverflowError | ArgumentError
       Log.error(exception: ex) { "QPACK encoder stream error" }
-      error = HTTP3::Exception.new(HTTP3::Error::QPACK_ENCODER_STREAM_ERROR, ex.message || "QPACK encoder stream error")
+      error = if quic_stream.finished_reading? && ex.cause.is_a?(IO::EOFError)
+                HTTP3::Exception.new(HTTP3::Error::CLOSED_CRITICAL_STREAM, "QPACK encoder stream closed mid-instruction")
+              else
+                HTTP3::Exception.new(HTTP3::Error::QPACK_ENCODER_STREAM_ERROR, ex.message || "QPACK encoder stream error")
+              end
       set_error(error)
       close(error.error_code)
     rescue ex
