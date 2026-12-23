@@ -121,7 +121,7 @@ module HTTP3
         begin
           push_stream.priority = Priority.parse(frame.priority_field_value)
           Log.debug { "Updated priority for push stream #{push_id}: #{push_stream.priority}" }
-        rescue ex : ArgumentError
+        rescue ArgumentError
           Log.warn { "Invalid priority field value: #{frame.priority_field_value}" }
         end
       else
@@ -160,13 +160,13 @@ module HTTP3
       # RFC 9114 Section 4.6: Server MUST NOT send push promises until it receives MAX_PUSH_ID
       unless @received_max_push_id
         Log.warn { "Cannot push: client has not sent MAX_PUSH_ID frame" }
-        return nil
+        return
       end
 
       # Check if we've exceeded the push limit advertised by client
       if @next_push_id > @max_push_id
         Log.warn { "Cannot push: push ID #{@next_push_id} exceeds MAX_PUSH_ID (#{@max_push_id})" }
-        return nil
+        return
       end
 
       push_id = @next_push_id
@@ -175,7 +175,7 @@ module HTTP3
       # Check if this push was already cancelled
       if @cancelled_push_ids.includes?(push_id)
         Log.debug { "Push ID #{push_id} was pre-cancelled" }
-        return nil
+        return
       end
 
       # Encode the push promise headers

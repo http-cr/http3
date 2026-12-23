@@ -120,7 +120,7 @@ module HTTP3
     # ```
     # response = client.post("/api/items", body: %({"name":"widget"}))
     # ```
-    def post(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO | Nil = nil) : HTTP::Client::Response
+    def post(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO? = nil) : HTTP::Client::Response
       exec("POST", path, headers, body)
     end
 
@@ -129,7 +129,7 @@ module HTTP3
     # ```
     # response = client.put("/api/items/1", body: %({"name":"updated"}))
     # ```
-    def put(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO | Nil = nil) : HTTP::Client::Response
+    def put(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO? = nil) : HTTP::Client::Response
       exec("PUT", path, headers, body)
     end
 
@@ -165,7 +165,7 @@ module HTTP3
     # ```
     # response = client.patch("/api/items/1", body: %({"active":true}))
     # ```
-    def patch(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO | Nil = nil) : HTTP::Client::Response
+    def patch(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO? = nil) : HTTP::Client::Response
       exec("PATCH", path, headers, body)
     end
 
@@ -219,7 +219,7 @@ module HTTP3
     # response = client.exec("POST", "/submit", HTTP::Headers{"content-type" => "text/plain"}, "hello")
     # response.status_code # => 200
     # ```
-    def exec(method : String, path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO | Nil = nil) : HTTP::Client::Response
+    def exec(method : String, path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO? = nil) : HTTP::Client::Response
       connection = ensure_connection!
       stream = connection.create_request_stream
 

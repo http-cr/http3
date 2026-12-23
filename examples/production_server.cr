@@ -273,13 +273,8 @@ module HTTP3Example
 
     private def setup_signals
       # Handle graceful shutdown on SIGINT (Ctrl+C) and SIGTERM
-      Signal::INT.trap do
-        Log.info { "Received SIGINT, shutting down..." }
-        shutdown
-      end
-
-      Signal::TERM.trap do
-        Log.info { "Received SIGTERM, shutting down..." }
+      Process.on_terminate do |reason|
+        Log.info { "Received #{reason}, shutting down..." }
         shutdown
       end
     end

@@ -230,11 +230,9 @@ module HTTP3
       end
 
       expired.uniq(&.http3_connection).each do |info|
-        begin
-          info.http3_connection.shutdown_gracefully(drain_timeout: 1.second)
-        rescue ex
-          Log.warn(exception: ex) { "Error during graceful shutdown of idle session" }
-        end
+        info.http3_connection.shutdown_gracefully(drain_timeout: 1.second)
+      rescue ex
+        Log.warn(exception: ex) { "Error during graceful shutdown of idle session" }
       end
 
       if removed_count > 0
@@ -323,7 +321,7 @@ module HTTP3
       return existing if existing
 
       # Never create a new session from a short-header packet
-      return nil unless is_long_header
+      return unless is_long_header
 
       # New connection - create session
       Log.debug { "New client connection from #{remote} (DCID: #{dcid.hexstring})" }
@@ -405,11 +403,13 @@ module HTTP3
       quic_session.on_new_connection_id = ->(cid_bytes : Bytes) {
         cid_key = cid_bytes.hexstring
         @sessions_mutex.synchronize { @sessions_by_dcid[cid_key] = info }
+        nil
       }
 
       quic_session.on_remove_connection_id = ->(cid_bytes : Bytes) {
         cid_key = cid_bytes.hexstring
         @sessions_mutex.synchronize { @sessions_by_dcid.delete(cid_key) }
+        nil
       }
 
       Log.debug { "HTTP/3 connection established for #{remote}" }

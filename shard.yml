@@ -1,5 +1,5 @@
 name: http3
-version: 1.0.0
+version: 1.0.1
 description: HTTP/3 (RFC 9114) server and client implementation for Crystal over QUIC
 
 authors:

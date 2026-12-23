@@ -72,7 +72,7 @@ http3_conn : HTTP3::Connection? = nil
 transport_loop : QUIC::TransportLoop? = nil
 
 # Handle Ctrl+C gracefully
-Signal::INT.trap do
+Process.on_terminate do
   puts "\nShutting down..."
   if conn = http3_conn
     conn.close

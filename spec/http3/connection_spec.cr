@@ -101,7 +101,7 @@ describe HTTP3::Connection do
       headers[":authority"] = "example.com"
       headers["content-type"] = "application/json"
 
-      body = %{{"test": "data"}}
+      body = %({"test": "data"})
 
       stream = connection.send_request("POST", "/api/test", headers, body)
 

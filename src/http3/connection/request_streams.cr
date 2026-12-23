@@ -46,20 +46,18 @@ module HTTP3
 
     private def spawn_request_handler(stream : Stream, headers : HTTP::Headers, handler : HTTP::Server::Context ->, stream_id : UInt64) : Nil
       spawn do
-        begin
-          process_request_with_headers(stream, headers, handler)
-        rescue ex : HTTP3::Exception
-          Log.error(exception: ex) { "Connection error from request stream #{stream_id}: #{ex.error_code} (0x#{ex.error_code.to_u64.to_s(16)})" }
-          Log.debug { "Setting error and closing connection from request stream fiber" }
-          set_error(ex)
-          close(ex.error_code)
-        rescue ex : Exception
-          Log.error(exception: ex) { "Unexpected error from request stream #{stream_id}" }
-          http3_ex = HTTP3::Exception.new(HTTP3::Error::INTERNAL_ERROR, ex.message || "Unknown error in request stream")
-          Log.debug { "Converting unexpected error to INTERNAL_ERROR and closing connection" }
-          set_error(http3_ex)
-          close(http3_ex.error_code)
-        end
+        process_request_with_headers(stream, headers, handler)
+      rescue ex : HTTP3::Exception
+        Log.error(exception: ex) { "Connection error from request stream #{stream_id}: #{ex.error_code} (0x#{ex.error_code.to_u64.to_s(16)})" }
+        Log.debug { "Setting error and closing connection from request stream fiber" }
+        set_error(ex)
+        close(ex.error_code)
+      rescue ex : Exception
+        Log.error(exception: ex) { "Unexpected error from request stream #{stream_id}" }
+        http3_ex = HTTP3::Exception.new(HTTP3::Error::INTERNAL_ERROR, ex.message || "Unknown error in request stream")
+        Log.debug { "Converting unexpected error to INTERNAL_ERROR and closing connection" }
+        set_error(http3_ex)
+        close(http3_ex.error_code)
       end
     end
 
@@ -78,7 +76,7 @@ module HTTP3
 
       @push_manager.auto_push(self, stream, path) if @role == Role::Server
 
-      %w(:method :path :scheme :authority).each { |key| headers.delete(key) }
+      %w[:method :path :scheme :authority].each { |key| headers.delete(key) }
       body_io = read_request_body(stream, method)
       request = HTTP::Request.new(method, path, headers, body: body_io, version: "HTTP/3")
 
@@ -121,7 +119,7 @@ module HTTP3
     end
 
     private def read_request_body(stream : Stream, method : String) : IO::Memory?
-      return nil if method == "GET" || method == "HEAD"
+      return if method == "GET" || method == "HEAD"
 
       mem = IO::Memory.new
       begin
@@ -132,7 +130,7 @@ module HTTP3
         end
       rescue IO::EOFError
       end
-      return nil unless mem.size > 0
+      return unless mem.size > 0
 
       mem.rewind
       mem
@@ -203,7 +201,7 @@ module HTTP3
     # stream = conn.send_request("POST", "/echo", HTTP::Headers{":authority" => "example.com"}, "hello")
     # response_headers = stream.read_headers
     # ```
-    def send_request(method : String, path : String, headers : HTTP::Headers, body : String | Bytes | IO | Nil = nil) : Stream
+    def send_request(method : String, path : String, headers : HTTP::Headers, body : String | Bytes | IO? = nil) : Stream
       stream = create_request_stream
 
       # Add pseudo-headers

@@ -385,13 +385,8 @@ module ProductionHTTP3
 
     private def setup_signals
       # Handle graceful shutdown on SIGINT (Ctrl+C) and SIGTERM
-      Signal::INT.trap do
-        Log.info { "Received SIGINT, shutting down gracefully..." }
-        shutdown
-      end
-
-      Signal::TERM.trap do
-        Log.info { "Received SIGTERM, shutting down gracefully..." }
+      Process.on_terminate do |reason|
+        Log.info { "Received #{reason}, shutting down gracefully..." }
         shutdown
       end
     end

@@ -136,36 +136,24 @@ module HTTP3
     # Transition to a new state with validation
     # RFC 9114 Section 6.1: Stream state transitions
     private def transition_to(new_state : State)
-      # Validate transition is legal
-      case @state
-      when State::Idle
-        # From Idle, can transition to Open or Closed
-        unless new_state.open? || new_state.closed?
-          raise HTTP3::Exception.new(HTTP3::Error::GENERAL_PROTOCOL_ERROR,
-            "Invalid state transition from Idle to #{new_state}")
-        end
-      when State::Open
-        # From Open, can transition to HalfClosedLocal, HalfClosedRemote, or Closed
-        unless new_state.half_closed_local? || new_state.half_closed_remote? || new_state.closed?
-          raise HTTP3::Exception.new(HTTP3::Error::GENERAL_PROTOCOL_ERROR,
-            "Invalid state transition from Open to #{new_state}")
-        end
-      when State::HalfClosedLocal
-        # From HalfClosedLocal, can only transition to Closed
-        unless new_state.closed?
-          raise HTTP3::Exception.new(HTTP3::Error::GENERAL_PROTOCOL_ERROR,
-            "Invalid state transition from HalfClosedLocal to #{new_state}")
-        end
-      when State::HalfClosedRemote
-        # From HalfClosedRemote, can only transition to Closed
-        unless new_state.closed?
-          raise HTTP3::Exception.new(HTTP3::Error::GENERAL_PROTOCOL_ERROR,
-            "Invalid state transition from HalfClosedRemote to #{new_state}")
-        end
-      when State::Closed
-        # Cannot transition from Closed state
-        raise HTTP3::Exception.new(HTTP3::Error::GENERAL_PROTOCOL_ERROR,
-          "Stream already closed, cannot transition to #{new_state}")
+      valid = case @state
+              when State::Idle
+                new_state.open? || new_state.closed?
+              when State::Open
+                new_state.half_closed_local? || new_state.half_closed_remote? || new_state.closed?
+              when State::HalfClosedLocal, State::HalfClosedRemote
+                new_state.closed?
+              else
+                false
+              end
+
+      unless valid
+        msg = if @state.closed?
+                "Stream already closed, cannot transition to #{new_state}"
+              else
+                "Invalid state transition from #{@state} to #{new_state}"
+              end
+        raise HTTP3::Exception.new(HTTP3::Error::GENERAL_PROTOCOL_ERROR, msg)
       end
 
       Log.debug { "Stream #{@quic_stream.id} state transition: #{@state} → #{new_state}" }
@@ -280,8 +268,6 @@ module HTTP3
         headers_frame = HeadersFrame.decode(payload_io, frame_length)
         @pending_trailers_payload = headers_frame.encoded_headers
         nil
-      else
-        nil
       end
     end
 
@@ -295,8 +281,8 @@ module HTTP3
     # end
     # ```
     def read_trailers : HTTP::Headers?
-      return nil unless @headers_received
-      return nil if @trailers_received
+      return unless @headers_received
+      return if @trailers_received
 
       if pending = @pending_trailers_payload
         @pending_trailers_payload = nil
@@ -316,8 +302,6 @@ module HTTP3
           trailers = decode_headers(headers_frame.encoded_headers, validate: false)
           HeaderValidator.validate_trailer_headers(trailers)
           trailers
-        else
-          nil
         end
       rescue IO::EOFError
         if @state.open?
@@ -569,7 +553,7 @@ module HTTP3
 
     private def try_decode_buffered_frame : {UInt64, UInt64, IO}?
       buffered = @frame_buffer.size - @frame_buffer_pos
-      return nil unless buffered > 0
+      return unless buffered > 0
 
       slice = @frame_buffer.to_slice[@frame_buffer_pos, buffered.to_i]
       frame_io = IO::Memory.new(slice, writable: false)

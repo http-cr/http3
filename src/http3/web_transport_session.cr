@@ -120,7 +120,7 @@ module HTTP3
     # ```
     def read_capsule : Capsule::Base?
       data = @stream.read_data
-      return nil if data.nil? || data.empty?
+      return if data.nil? || data.empty?
       io = IO::Memory.new(data, writable: false)
       Capsule.decode(io)
     rescue IO::EOFError

@@ -213,7 +213,7 @@ module HTTP3
           new_priority = Priority.parse(priority_update.priority_field_value)
           @scheduler.update_priority(stream, new_priority)
           Log.debug { "Updated priority for stream #{priority_update.element_id}: #{new_priority}" }
-        rescue ex : ArgumentError
+        rescue ArgumentError
           Log.warn { "Invalid priority field value: #{priority_update.priority_field_value}" }
         end
       else

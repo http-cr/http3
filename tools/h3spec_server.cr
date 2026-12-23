@@ -198,13 +198,7 @@ rescue ex
 end
 
 # Handle shutdown signals
-Signal::INT.trap do
-  puts "\nShutting down server..."
-  server.stop
-  exit 0
-end
-
-Signal::TERM.trap do
+Process.on_terminate do
   puts "\nShutting down server..."
   server.stop
   exit 0

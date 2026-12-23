@@ -133,7 +133,7 @@ server = HTTP3::MultiSessionServer.new(
 )
 
 # Handle Ctrl+C gracefully
-Signal::INT.trap do
+Process.on_terminate do
   puts "\nShutting down..."
   server.stop
   exit 0

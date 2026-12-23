@@ -84,7 +84,7 @@ class HTTP::Server
                    when HTTP::Handler::HandlerProc
                      handler
                    when HTTP::Handler
-                     ->(context : HTTP::Server::Context) { handler.call(context) }
+                     ->(context : HTTP::Server::Context) { handler.call(context); nil }
                    else
                      raise "Invalid handler type"
                    end
@@ -118,11 +118,9 @@ class HTTP::Server
     servers.each do |http3_server|
       # Spawn fiber for each HTTP/3 server endpoint
       fiber = spawn(name: "HTTP/3 Server #{http3_server.@endpoint.bound_address}") do
-        begin
-          http3_server.listen
-        rescue ex
-          Log.error(exception: ex) { "HTTP/3 server error" }
-        end
+        http3_server.listen
+      rescue ex
+        Log.error(exception: ex) { "HTTP/3 server error" }
       end
 
       fibers << fiber

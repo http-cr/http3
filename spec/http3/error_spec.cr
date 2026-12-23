@@ -103,11 +103,9 @@ describe HTTP3::Exception do
   end
 
   it "provides error code in caught exception" do
-    begin
-      raise HTTP3::Exception.new(HTTP3::Error::SETTINGS_ERROR)
-    rescue ex : HTTP3::Exception
-      ex.error_code.should eq(HTTP3::Error::SETTINGS_ERROR)
-      ex.code.should eq(0x0109_u64)
-    end
+    raise HTTP3::Exception.new(HTTP3::Error::SETTINGS_ERROR)
+  rescue ex : HTTP3::Exception
+    ex.error_code.should eq(HTTP3::Error::SETTINGS_ERROR)
+    ex.code.should eq(0x0109_u64)
   end
 end
