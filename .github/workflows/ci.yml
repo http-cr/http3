@@ -1,0 +1,226 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure Git for private dependencies
+        env:
+          GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+
+      - name: Cache shards
+        uses: actions/cache@v4
+        with:
+          path: lib
+          key: ${{ runner.os }}-shards-${{ hashFiles('shard.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-shards-
+
+      - name: Install dependencies
+        run: shards install
+
+      - name: Run tests
+        run: crystal spec --verbose --error-trace --warnings=all
+
+  format:
+    name: Check Formatting
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+
+      - name: Check code formatting
+        run: crystal tool format --check
+
+  lint:
+    name: Run Ameba Linter
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Ameba
+        uses: docker://ghcr.io/crystal-ameba/ameba
+
+  build:
+    name: Build Examples & Tools
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure Git for private dependencies
+        env:
+          GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+
+      - name: Cache shards
+        uses: actions/cache@v4
+        with:
+          path: lib
+          key: ${{ runner.os }}-shards-${{ hashFiles('shard.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-shards-
+
+      - name: Install dependencies
+        run: shards install
+
+      - name: Type-check examples and h3spec server
+        run: |
+          for file in \
+            examples/server.cr \
+            examples/tls_server.cr \
+            examples/single_client_server.cr \
+            examples/multi_client_server.cr \
+            examples/production_server.cr \
+            examples/production_http3_server.cr \
+            tools/h3spec_server.cr; do
+            echo "Checking $file"
+            crystal build --no-codegen --warnings=all "$file"
+          done
+
+      - name: Check release mode compilation
+        run: |
+          crystal build --release --no-codegen --warnings=all examples/server.cr
+          crystal build --release --no-codegen --warnings=all tools/h3spec_server.cr
+
+  h3spec:
+    name: h3spec & aioquic Conformance Testing
+    runs-on: ubuntu-latest
+    needs: [test, build]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure Git for private dependencies
+        env:
+          GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache shards
+        uses: actions/cache@v4
+        with:
+          path: lib
+          key: ${{ runner.os }}-shards-${{ hashFiles('shard.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-shards-
+
+      - name: Install dependencies
+        run: shards install
+
+      - name: Install h3spec
+        run: |
+          curl -fsSL -o /tmp/h3spec https://github.com/kazu-yamamoto/h3spec/releases/latest/download/h3spec-linux-x86_64
+          chmod +x /tmp/h3spec
+          sudo mv /tmp/h3spec /usr/local/bin/h3spec
+
+      - name: Install aioquic
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install aioquic
+
+      - name: Generate ephemeral TLS certificates
+        run: |
+          cd tools
+          ./generate_certs.sh
+
+      - name: Build h3spec test server
+        run: crystal build --warnings=all tools/h3spec_server.cr -o tools/h3spec_server
+
+      - name: Run h3spec and aioquic HTTP/3 conformance tests
+        run: |
+          set -euo pipefail
+
+          H3SPEC_HOST=127.0.0.1 \
+          H3SPEC_PORT=4433 \
+          H3SPEC_CERT=tools/localhost.crt \
+          H3SPEC_KEY=tools/localhost.key \
+          ./tools/h3spec_server > tools/server.log 2>&1 &
+          SERVER_PID=$!
+
+          cleanup() {
+            local status=$?
+            if kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill "$SERVER_PID" 2>/dev/null || true
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            if [ "$status" -ne 0 ]; then
+              echo "=== tools/server.log ==="
+              cat tools/server.log || true
+            fi
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 20); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "h3spec_server exited prematurely"
+              exit 1
+            fi
+            if grep -q "Server ready!" tools/server.log 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+
+          echo "=== Running h3spec ==="
+          h3spec 127.0.0.1 4433 --no-validate --timeout=2000
+
+          echo "=== Running aioquic HTTP/3 interop ==="
+          python3 tools/interop_aioquic_h3.py --host 127.0.0.1 --port 4433 --server-name localhost
