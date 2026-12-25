@@ -396,6 +396,31 @@ describe HTTP3::Server do
     end
   end
 
+  it "does not wait for the acknowledgement of headers that could not be sent" do
+    config = HTTP3::Config.new
+    config.write_timeout = 20.milliseconds
+    failed = Channel(HTTP::Server::ClientError).new(1)
+    # More than the stream takes.
+    large = handler do |context|
+      context.response.headers["X-New"] = "value"
+      context.response.headers["X-Large"] = "x" * 500_000
+      context.response.flush
+    rescue error : HTTP::Server::ClientError
+      failed.send(error)
+      raise error
+    end
+    with_server(large, config) do |port, server|
+      # The client does not read.
+      RawClient.open(port, control: Raw.settings({1 => 4096, 7 => 16})) do |client|
+        client.send(Raw.get("/"))
+        receive(failed).cause.should be_a IO::TimeoutError
+        encoder = server.connections[0].@encoder
+        encoder.insert_count.should be > 0
+        eventually { encoder.outstanding_section_count == 0 }
+      end
+    end
+  end
+
   it "keeps the mark of headers that must not be indexed" do
     marked = Channel(Set(String)).new(1)
     with_client(handler { |context|

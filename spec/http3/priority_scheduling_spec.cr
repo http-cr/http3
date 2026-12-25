@@ -2,16 +2,16 @@ require "../spec_helper"
 
 private SIZE = 3_000_000
 
-# Requests "/low" and "/high", both of which wait until the block returns. Then
-# returns how much of the first has arrived when the second is complete.
-private def overtaken(low = Raw.get("/low"), high = Raw.get("/high"), handler = handler { }, & : RawClient ->) : Int32
+# Requests "/low" and "/high", whose response has *size* bytes. Both wait until the block
+# returns. Then returns how much of the first has arrived when the second is complete.
+private def overtaken(low = Raw.get("/low"), high = Raw.get("/high"), handler = handler { }, *, size = SIZE, & : RawClient ->) : Int32
   arrived = Channel(Nil).new
   release = Channel(Nil).new
   both = handler do |context|
     handler.call(context)
     arrived.send(nil)
     release.receive?
-    context.response.write(Bytes.new(SIZE))
+    context.response.write(Bytes.new(context.request.path == "/high" ? size : SIZE))
   end
   with_server(both) do |port|
     config = QUIC::Config.new
@@ -25,11 +25,11 @@ private def overtaken(low = Raw.get("/low"), high = Raw.get("/high"), handler = 
       count = Atomic(Int32).new(0)
       reading = in_fiber do
         buffer = Bytes.new(65_536)
-        while (size = streams[0].read(buffer)) > 0
-          count.add(size)
+        while (read = streams[0].read(buffer)) > 0
+          count.add(read)
         end
       end
-      Raw.read(streams[1]).body.bytesize.should eq SIZE
+      Raw.read(streams[1]).body.bytesize.should eq size
       result = count.get
       receive(reading).should be_nil
       count.get.should be >= SIZE
@@ -50,11 +50,11 @@ describe "Priorities of responses" do
   end
 
   it "are shared evenly if the client says nothing" do
-    overtaken { }.should be_close(SIZE, SIZE // 3)
+    overtaken(size: SIZE // 3) { }.should be_close(SIZE // 3, SIZE // 6)
   end
 
   it "are shared evenly if both are incremental" do
-    overtaken(prioritized("/low", "i"), prioritized("/high", "i")) { }.should be_close(SIZE, SIZE // 3)
+    overtaken(prioritized("/low", "i"), prioritized("/high", "i"), size: SIZE // 3) { }.should be_close(SIZE // 3, SIZE // 6)
   end
 
   it "can be changed by PRIORITY_UPDATE frames" do

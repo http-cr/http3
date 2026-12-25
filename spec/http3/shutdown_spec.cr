@@ -22,6 +22,21 @@ private def goaways(client : RawClient) : Channel(Array(UInt64) | Exception)
   end
 end
 
+# Passes a network that delays all but the first packet of the client until the channel
+# is closed, so that no handshake completes.
+private def hold_handshake(port, & : Network, Channel(Nil) ->) : Nil
+  Network.open(port) do |network|
+    release = Channel(Nil).new
+    network.drop = ->(from_client : Bool, _data : Bytes) do
+      release.receive? if from_client && network.forwarded > 0
+      false
+    end
+    yield network, release
+  ensure
+    release.try(&.close)
+  end
+end
+
 describe "HTTP3::Server#close" do
   it "completes requests in progress, and refuses others in a way that clients can repeat them" do
     requested = Channel(Nil).new
@@ -173,37 +188,36 @@ describe "HTTP3::Server#close" do
     end
   end
 
-  {"waits for handshakes" => LIMIT, "lets clients go on that are about to connect" => Time::Span::ZERO}.each do |name, timeout|
-    it name do
-      processed = Atomic(Int32).new(0)
-      count = handler do |context|
-        processed.add(1)
-        context.response.print "done"
+  it "waits for handshakes, and tells those clients too that nothing was processed" do
+    with_server(handler { }) do |port, server|
+      hold_handshake(port) do |network, release|
+        opened = in_fiber { RawClient.new(network.port, Raw.settings) }
+        eventually { network.forwarded > 1 }
+        closing = in_fiber { server.close }
+        eventually { server.closed? }
+        release.close
+        client = receive(opened).as(RawClient)
+        receive(goaways(client)).should eq [(1_u64 << 62) - 4, 0]
+        client.close_code.should eq Code::NoError.value
+        receive(closing).should be_nil
       end
-      with_server(count) do |port, server|
-        Network.open(port) do |network|
-          held = Channel(Nil).new
-          packets = 0
-          # All but the first packet of the client is lost for a while, so the handshake
-          # does not end.
-          network.drop = ->(from_client : Bool, _data : Bytes) do
-            from_client && (packets += 1) > 1 && !held.closed?
-          end
-          client = new_client(network.port)
-          response = in_fiber { client.post("/", body: "x").body }
-          eventually { packets > 1 }
-          replacement = HTTP3::Server.new(Fixtures.server_context, count)
-          network.server_port = replacement.bind("127.0.0.1", 0).port
-          spawn { replacement.listen }
-          closing = in_fiber { server.close(timeout) }
-          eventually { server.closed? }
-          held.close
-          receive(response).should eq "done"
-          receive(closing).should be_nil
-          processed.get.should eq 1
-          client.close
-          replacement.close
-        end
+    end
+  end
+
+  it "lets clients go on that are about to connect" do
+    with_server(handler(&.response.print("old"))) do |port, server|
+      hold_handshake(port) do |network, release|
+        client = new_client(network.port)
+        response = in_fiber { client.post("/", body: "x").body }
+        eventually { network.forwarded > 1 }
+        replacement = HTTP3::Server.new(Fixtures.server_context, handler(&.response.print("new")))
+        network.server_port = replacement.bind("127.0.0.1", 0).port
+        spawn { replacement.listen }
+        server.close(Time::Span::ZERO)
+        release.close
+        receive(response).should eq "new"
+        client.close
+        replacement.close
       end
     end
   end
