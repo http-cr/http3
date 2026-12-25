@@ -273,7 +273,9 @@ end
 All methods can be called from any fiber, also in parallel, except that a request or a
 response belongs to its handler: one fiber may read the request while another writes the
 response, but not more. A handler that does not read a request, or a client that does
-not read a response, holds up nobody else, also on the same connection.
+not read a response, holds up nobody else, also on the same connection. The exception is
+when so many do this that they use up `QUIC::Config#memory_limit`: then the others get
+slower. `Config#write_timeout` ends responses that nobody reads.
 
 With several threads in the execution context, connections and handlers are spread over
 them:
