@@ -17,7 +17,8 @@ class Network
   getter port : Int32
 
   @front : UDPSocket
-  @clients = {} of Socket::IPAddress => UDPSocket
+  # What to send packets of a client with, and where to.
+  @clients = {} of Socket::IPAddress => {UDPSocket, Socket::IPAddress}
   @clients_mutex = Mutex.new
 
   # Where packets of clients go that were not heard of before, or after `#rebind`.
@@ -30,8 +31,8 @@ class Network
     spawn(name: "Network") do
       forward(@front) do |data, client|
         next if (only = @only_client) && only != client
-        socket = @clients_mutex.synchronize { @clients[client] ||= connect(client) }
-        pass(true, data) { |packet| socket.send(packet) }
+        socket, server = @clients_mutex.synchronize { @clients[client] ||= {connect(client), Socket::IPAddress.new("127.0.0.1", @server_port)} }
+        pass(true, data) { |packet| socket.send(packet, server) }
       end
     end
   end
@@ -48,7 +49,7 @@ class Network
   # Gives all clients another port, as seen by the server.
   def rebind : Nil
     @clients_mutex.synchronize do
-      @clients.each_value(&.close)
+      @clients.each_value(&.first.close)
       @clients.clear
     end
   end
@@ -70,9 +71,10 @@ class Network
     socket
   end
 
+  # Forwards what comes from the server. The socket is not connected, because on Linux
+  # the event loop calls a socket ready for ever after a single ECONNREFUSED.
   private def connect(client : Socket::IPAddress) : UDPSocket
     socket = bind
-    socket.connect("127.0.0.1", @server_port)
     spawn(name: "Network") do
       forward(socket) { |data| pass(false, data) { |packet| @front.send(packet, client) } }
     end
