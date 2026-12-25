@@ -77,6 +77,12 @@ module HTTP3
       end
     end
 
+    # Passes the datagrams of *queue*, which is from `#open`, to *sink* instead. It is
+    # called with a lock held.
+    def redirect(queue : DatagramQueue, sink : Bytes ->) : Nil
+      @mutex.synchronize { queue.redirect(sink) }
+    end
+
     # What `#open` returned for the stream *id*.
     def [](id : UInt64) : DatagramQueue
       @mutex.synchronize { @queues[id] }

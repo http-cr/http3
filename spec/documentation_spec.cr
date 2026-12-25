@@ -48,7 +48,41 @@ private module Documentation
   end
 end
 
+# All examples, the program in the README first.
+private def examples : Array(String)
+  examples = Documentation.blocks(File.read(Documentation::ROOT / "README.md"))
+  Dir.glob(Documentation::ROOT / "src" / "**" / "*.cr") do |file|
+    examples.concat(Documentation.comment_blocks(File.read(file)))
+  end
+  examples
+end
+
 describe "documentation" do
+  it "has no loops whose variable is shared by the fibers that they start" do
+    examples.each do |example|
+      example.should_not match /^( *)while \w+ = [^\n]*\n(?:\1 +[^\n]*\n)*?\1 +[^\n]*\bspawn\b/m
+    end
+  end
+
+  it "has a server and a client that keep requests apart that come at the same time" do
+    server = examples.first.lines.take_while { |line| !line.starts_with?("address = ") }.join('\n')
+    client = examples.find!(&.starts_with?("def sizes("))
+    success, output = Documentation.run(<<-CRYSTAL)
+      #{server}
+      port = server.bind("localhost", 0).port
+      spawn { server.listen }
+      #{client}
+      client = HTTP3::Client.new("localhost", port)
+      # Every response has another size.
+      paths = Array.new(100) { |index| "/?name=\#{"x" * index}y" }
+      puts sizes(client, paths) == Array.new(100) { |index| "Hello y, this is HTTP/3\\n".bytesize + index }
+      client.close
+      server.close
+      CRYSTAL
+    output.should eq "true\n"
+    success.should be_true
+  end
+
   it "has a program in the README that works" do
     readme = File.read(Documentation::ROOT / "README.md")
     program = Documentation.blocks(readme).first
@@ -58,10 +92,7 @@ describe "documentation" do
   end
 
   it "has examples that work" do
-    examples = Documentation.blocks(File.read(Documentation::ROOT / "README.md")).skip(1)
-    Dir.glob(Documentation::ROOT / "src" / "**" / "*.cr") do |file|
-      examples.concat(Documentation.comment_blocks(File.read(file)))
-    end
+    examples = examples().skip(1)
     examples.size.should be > 15
 
     program = String.build do |io|

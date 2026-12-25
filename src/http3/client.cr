@@ -14,7 +14,8 @@ module HTTP3
   #
   # The client connects when it has to, and keeps the connection for further
   # requests, all of which share it. If the server closes it or goes away, the next
-  # request makes a new one.
+  # request makes a new one. That a server has disappeared without a word is noticed after
+  # `QUIC::Config#idle_timeout`, or when a request exceeds its `#read_timeout`.
   #
   # By default the certificate of the server has to be for the host, and issued by
   # an authority that the system trusts. To trust another one, pass a TLS context,
@@ -153,6 +154,8 @@ module HTTP3
           return exchange
         rescue error : IO::Error
           exchange.close
+          # The next request should not have to wait, too.
+          connection.retire if exchange.server_lost?(error)
           raise error unless attempt < MAX_ATTEMPTS && exchange.repeatable?(error) && body.rewind
           # GOAWAY may be on its way.
           connection.retire if exchange.rejected?(error)

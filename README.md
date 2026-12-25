@@ -183,6 +183,12 @@ too busy, are sent again by themselves, up to twice, if their body is a `String`
 `Bytes`. So are requests without a body to a connection that breaks, if repeating
 them is harmless, as with `GET`.
 
+If the server disappears without a word, because its machine was restarted, for example,
+its connection is given up as soon as a request exceeds `#read_timeout`, or else after
+`config.quic.idle_timeout`, 30 seconds by default. So set a `#read_timeout`. A server that
+has the same `config.quic.secret` as before tells its clients at once that their
+connections are gone.
+
 Proxies have to pass on headers that must not be compressed as such (RFC 9204 section
 7.1.3). `HTTP3::Server::Request#never_index?` tells which these are, and
 `HTTP3::Client::Request#never_index` marks them.
@@ -215,8 +221,9 @@ when that is used up, connections that hold much get slower. See
 ### Extensions
 
 An `HTTP3::Extension` can announce settings, accept extended CONNECT requests, send and
-receive datagrams, and take over streams of its own types, in servers and clients. This
-one echoes everything:
+receive datagrams, and take over streams of its own types, in servers and clients. If
+those streams wait for somebody to take them, `Extension#hold_streams?` keeps the peer from
+opening any number of them. This one echoes everything:
 
 ```crystal
 class Echo < HTTP3::Extension

@@ -48,6 +48,24 @@ describe HTTP3::DatagramRouter do
     router.dropped.should eq 3 + 6 + 1 + 62
   end
 
+  it "can pass them on instead of keeping them" do
+    router = HTTP3::DatagramRouter.new(2, early: false)
+    queue = router.open(0)
+    received = [] of String
+    router.route(datagram(0, "a"))
+    router.redirect(queue, ->(data : Bytes) { received << String.new(data); nil })
+    %w(b c d).each { |content| router.route(datagram(0, content)) }
+    received.should eq %w(a b c d)
+    router.dropped.should eq 0
+    router.close(0)
+    # What had arrived before.
+    queue = router.open(4)
+    router.route(datagram(4, "e"))
+    router.close(4)
+    router.redirect(queue, ->(data : Bytes) { received << String.new(data); nil })
+    received.last.should eq "e"
+  end
+
   it "keeps some for a stream that later ones have overtaken" do
     router = HTTP3::DatagramRouter.new(100, early: true)
     router.open(8)

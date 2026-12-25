@@ -24,6 +24,10 @@ module HTTP3
       @slots = Slots.new(config.max_concurrent_requests)
     end
 
+    private def ready : Nil
+      expect_streams(@slots)
+    end
+
     private def accept_bidirectional(stream) : Nil
       id = stream.id.to_u64
       accepted = @mutex.synchronize do
@@ -59,7 +63,9 @@ module HTTP3
       reader = FrameReader.new(stream)
       reader.deadline = deadline = Time.instant + @config.header_timeout
       type = reader.type?
-      if type && (handler = frame_handler?(type))
+      handler = frame_handler?(type) if type
+      stream.release unless handler.try(&.holds_streams?)
+      if type && handler
         close_datagrams(id)
         stream.read_timeout = nil
         return take_over(handler, type, stream)

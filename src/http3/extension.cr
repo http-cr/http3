@@ -59,6 +59,14 @@ module HTTP3
       [] of UInt64
     end
 
+    # Whether the streams passed to `Handler#accept_stream` count against the limit of the
+    # peer until `QUIC::Stream#release` or `QUIC::Stream#close`, even if they are over
+    # before. Return true if the handler queues streams for somebody who takes them later:
+    # then no more can wait than the peer may have open.
+    def hold_streams? : Bool
+      false
+    end
+
     # What to close the connection with if one of the `#frame_types` appears later in a
     # stream.
     def misplaced_frame_error : ErrorCode | UInt64

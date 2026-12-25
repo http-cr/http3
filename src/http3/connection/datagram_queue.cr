@@ -6,6 +6,7 @@ module HTTP3
   class DatagramQueue
     @channel : Channel(Bytes)
     @dropped = Atomic(UInt64).new(0)
+    @sink : (Bytes ->)?
 
     def initialize(capacity : Int32)
       @channel = Channel(Bytes).new(capacity)
@@ -19,6 +20,10 @@ module HTTP3
     # Adds *data*, and returns whether another had to be dropped for it. Not to be
     # called by several fibers at a time.
     def push(data : Bytes) : Bool
+      if sink = @sink
+        sink.call(data)
+        return false
+      end
       full = false
       loop do
         select
@@ -33,6 +38,21 @@ module HTTP3
         else
         end
       end
+    end
+
+    # Passes all datagrams to *sink*, including those that wait. Not to be called
+    # together with `#push`.
+    def redirect(sink : Bytes ->) : Nil
+      loop do
+        select
+        when data = @channel.receive?
+          break unless data
+          sink.call(data)
+        else
+          break
+        end
+      end
+      @sink = sink
     end
 
     # Waits for the oldest. Nil after `#close`. Raises `IO::TimeoutError` after

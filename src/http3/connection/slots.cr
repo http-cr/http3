@@ -1,13 +1,17 @@
 module HTTP3
   # :nodoc:
   #
-  # Runs a limited number of tasks at a time, in fibers. As many can wait.
+  # Runs a limited number of tasks at a time, in fibers. Others can wait, by default as
+  # many.
   class Slots
     @mutex = Sync::Mutex.new
     @running = 0
+    # How many can wait.
+    property waiting_limit : Int32
     @waiting = Deque(->).new
 
     def initialize(@limit : Int32)
+      @waiting_limit = @limit
     end
 
     # Runs the block now or later. Returns false, and never runs it, if there are
@@ -18,7 +22,7 @@ module HTTP3
           @running += 1
           true
         else
-          return false if @waiting.size >= @limit
+          return false if @waiting.size >= @waiting_limit
           @waiting.push(task)
           false
         end

@@ -196,6 +196,8 @@ module HTTP3
       @datagrams = DatagramRouter.new(@config.datagram_queue, early: server?) if extensions.any?(&.datagrams?)
       extensions.each do |extension|
         handler = extension.attach(self)
+        handler.holds_streams = extension.hold_streams?
+        @hold_streams ||= extension.hold_streams?
         @extensions << handler
         extension.stream_types.each { |type| @stream_handlers[type] = handler }
         extension.frame_types.each do |type|
@@ -207,15 +209,24 @@ module HTTP3
       ready
     end
 
+    # Whether streams have to count until an extension releases them.
+    @hold_streams = false
+
     # A new stream, or one with instructions.
     private def handle_stream(stream) : Nil
       if type = @mutex.synchronize { @qpack_streams[stream.id]? }
-        critical(type) { receive_instructions(stream, type) }
-      elsif stream.bidirectional?
-        accept_bidirectional(stream)
-      else
-        accept_unidirectional(stream)
+        return critical(type) { receive_instructions(stream, type) }
       end
+      # Before anything is read of it.
+      stream.hold if @hold_streams
+      stream.bidirectional? ? accept_bidirectional(stream) : accept_unidirectional(stream)
+    end
+
+    # Streams for extensions need a slot for a moment. None is refused only because the
+    # peer opens as many at once as it may.
+    protected def expect_streams(slots : Slots) : Nil
+      return if @frame_handlers.empty?
+      slots.waiting_limit = Math.max(slots.waiting_limit, @config.quic.max_streams_bidi)
     end
 
     # Called when requests are possible.
@@ -467,9 +478,9 @@ module HTTP3
       reader = FrameReader.new(stream)
       return stream.close unless type = stream_type?(reader)
       stream.read_timeout = nil
-      if handler = @stream_handlers[type]?
-        return take_over(handler, type, stream)
-      end
+      handler = @stream_handlers[type]?
+      stream.release unless handler.try(&.holds_streams?)
+      return take_over(handler, type, stream) if handler
       case kind = StreamType.from_value?(type)
       when Nil       then stream.stop_sending(ErrorCode::StreamCreationError.value)
       when .control? then critical(kind) { claim(kind); control_stream(reader) }
@@ -610,6 +621,11 @@ module HTTP3
     # :nodoc:
     def open_datagrams(id : UInt64) : DatagramQueue?
       @datagrams.try(&.open(id))
+    end
+
+    # :nodoc:
+    def redirect_datagrams(queue : DatagramQueue, sink : Bytes ->) : Nil
+      @datagrams.try(&.redirect(queue, sink))
     end
 
     # :nodoc:

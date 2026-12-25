@@ -13,6 +13,8 @@ module HTTP3
     getter connection : Connection
     @closed = Atomic(Bool).new(false)
     @response : ResponseHead?
+    # Closed when no more datagrams can be sent or received.
+    @datagrams_ended = Channel(Nil).new
     # Only one fiber may wait for the response.
     @response_mutex = Sync::Mutex.new
 
@@ -136,7 +138,7 @@ module HTTP3
     # something of the tunnel wakes up.
     def close : Nil
       return if @closed.swap(true)
-      @connection.close_datagrams(id)
+      close_datagrams
       @message.close
       @on_close.call
     end
@@ -163,9 +165,12 @@ module HTTP3
     # sent yet.
     #
     # Raises `QUIC::DatagramError` if it is larger than `#max_datagram_size`, or if
-    # datagrams are not supported.
-    def send_datagram(data : Bytes) : Nil
-      @connection.session.send_datagram(datagram(data))
+    # datagrams are not supported, `IO::TimeoutError` if it has to wait for longer than
+    # *timeout*, and `IO::Error` if the tunnel is closed.
+    def send_datagram(data : Bytes, *, timeout : Time::Span? = nil) : Nil
+      @connection.session.send_datagram(datagram(data), timeout: timeout, cancel: @datagrams_ended)
+    rescue QUIC::Cancelled
+      raise IO::Error.new("Closed stream")
     end
 
     # Same as `#send_datagram`, but returns false instead of waiting.
@@ -175,6 +180,7 @@ module HTTP3
 
     private def datagram(data) : Bytes
       check_open
+      raise IO::Error.new("Closed stream") if @datagrams_ended.closed?
       unless @datagrams && @connection.peer_settings.datagrams?
         raise QUIC::DatagramError.new("HTTP datagrams are not enabled on both sides")
       end
@@ -193,6 +199,29 @@ module HTTP3
     def receive_datagram(timeout : Time::Span? = nil) : Bytes?
       queue = @datagrams || raise QUIC::DatagramError.new("HTTP datagrams are not enabled")
       queue.shift?(timeout)
+    end
+
+    # Calls the block with every datagram from now on, beginning with those that wait
+    # already, instead of keeping them for `#receive_datagram`. This saves a fiber.
+    #
+    # The block runs on the fiber that handles the connection. So it must not wait for
+    # anything, nor use the tunnel, but put the datagram somewhere. Raises
+    # `QUIC::DatagramError` if this side has not enabled datagrams.
+    def on_datagram(&block : Bytes ->) : Nil
+      queue = @datagrams || raise QUIC::DatagramError.new("HTTP datagrams are not enabled")
+      sink = ->(data : Bytes) do
+        block.call(data)
+    rescue error
+      Log.error(exception: error) { "Unhandled exception while receiving a datagram" }
+      end
+      @connection.redirect_datagrams(queue, sink)
+    end
+
+    # Ends sending and receiving datagrams, but not the tunnel. Whoever waits for either
+    # wakes up. `#close` does this too.
+    def close_datagrams : Nil
+      @datagrams_ended.close
+      @connection.close_datagrams(id)
     end
 
     # How many datagrams of this tunnel were received, but dropped because the

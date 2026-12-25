@@ -15,7 +15,7 @@ class Toy < HTTP3::Extension
   getter tunnels = Channel(HTTP3::Tunnel).new(100)
   getter? datagrams : Bool
 
-  def initialize(*, @datagrams = true, @respond : (HTTP3::ConnectRequest, Toy) -> = ->(request : HTTP3::ConnectRequest, toy : Toy) { toy.echo(request) })
+  def initialize(*, @datagrams = true, @hold_streams = false, @respond : (HTTP3::ConnectRequest, Toy) -> = ->(request : HTTP3::ConnectRequest, toy : Toy) { toy.echo(request) })
   end
 
   def settings : Hash(UInt64, UInt64)
@@ -36,6 +36,10 @@ class Toy < HTTP3::Extension
 
   def attach(connection : HTTP3::Connection) : HTTP3::Extension::Handler
     Handler.new(self, connection)
+  end
+
+  def hold_streams? : Bool
+    @hold_streams
   end
 
   # Accepts, and sends back everything.

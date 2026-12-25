@@ -394,6 +394,33 @@ describe HTTP3::Client do
     end
   end
 
+  it "does not use a connection again whose server has disappeared" do
+    gate = Channel(Nil).new
+    slow = handler { |context| context.request.path == "/slow" ? gate.receive? : context.response.print("Hello") }
+    with_server(slow) do |port, _|
+      with_server(handler(&.response.print("New"))) do |other_port, _|
+        network = Network.new(port)
+        client = new_client(network.port)
+        client.get("/").body.should eq "Hello"
+        connection = client.connection
+        # Slow, but alive.
+        client.read_timeout = 50.milliseconds
+        expect_raises(IO::TimeoutError) { client.get("/slow") }
+        client.connection.should be connection
+        gate.close
+        # It is replaced by one that knows nothing of the connection.
+        network.server_port = other_port
+        network.rebind
+        client.read_timeout = 500.milliseconds
+        expect_raises(IO::TimeoutError) { client.get("/") }
+        client.read_timeout = LIMIT
+        client.get("/").body.should eq "New"
+        client.close
+        network.close
+      end
+    end
+  end
+
   it "stops waiting to send after #write_timeout" do
     release = Channel(Nil).new
     config = HTTP3::Config.new

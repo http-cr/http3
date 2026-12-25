@@ -5,6 +5,13 @@ module HTTP3
     # The first request that the server does not handle, if it told.
     @goaway_id : UInt64?
     @ready = Channel(Nil).new
+    @slots : Slots
+
+    # :nodoc:
+    def initialize(session, config, settings)
+      super
+      @slots = Slots.new(config.max_concurrent_requests)
+    end
 
     # :nodoc:
     #
@@ -28,6 +35,7 @@ module HTTP3
     end
 
     private def ready : Nil
+      expect_streams(@slots)
       @ready.close
     end
 
@@ -46,6 +54,9 @@ module HTTP3
     # supports them, for example early drafts of WebTransport. With *check_settings*
     # false, look at `#peer_settings` for that, and nothing is checked here.
     #
+    # Waits while the server does not allow another request, but not longer than
+    # *timeout*, after which it raises `IO::TimeoutError`.
+    #
     # ```
     # client = HTTP3::Client.new("localhost", 4433)
     # tunnel = client.connection.connect("echo", authority: "localhost", path: "/chat")
@@ -55,10 +66,11 @@ module HTTP3
     # client.close
     # ```
     def connect(protocol : String, *, authority : String, path : String, scheme : String = "https",
-                headers : HTTP::Headers = HTTP::Headers.new, check_settings : Bool = true) : Tunnel
+                headers : HTTP::Headers = HTTP::Headers.new, check_settings : Bool = true,
+                timeout : Time::Span = config.header_timeout) : Tunnel
       raise Error.new("The server does not support extended CONNECT") if check_settings && !peer_settings.connect_protocol?
       head = RequestHead.new("CONNECT", authority: authority, path: path, scheme: scheme, protocol: protocol, headers: headers)
-      message = open_request(@config.header_timeout) || raise Error.new("The connection is going away")
+      message = open_request(timeout) || raise Error.new("The connection is going away")
       begin
         message.stream.priority = Priority.new(incremental: true).to_quic
         # Before the server can send any.
@@ -151,7 +163,9 @@ module HTTP3
 
     private def receive_goaway(id) : Nil
       raise ConnectionError.new(ErrorCode::IdError, "GOAWAY with the ID #{id}, which is no request") unless id % 4 == 0
+      first = false
       refused = @mutex.synchronize do
+        first = @goaway_id.nil?
         if (last = @goaway_id) && id > last
           raise ConnectionError.new(ErrorCode::IdError, "The ID of GOAWAY increased")
         end
@@ -161,7 +175,8 @@ module HTTP3
       end
       # Wakes up whoever waits for the response.
       refused.each(&.cancel(ErrorCode::RequestCancelled))
-      @extensions.each { |handler| notify(handler, &.going_away) }
+      # Servers say it twice, see `ServerConnection#shutdown`.
+      @extensions.each { |handler| notify(handler, &.going_away) } if first
       close_drained
     end
 
@@ -175,19 +190,17 @@ module HTTP3
     # Only extensions allow servers to open bidirectional streams.
     private def accept_bidirectional(stream) : Nil
       return close_with(unexpected_stream) if @frame_handlers.empty?
-      slots = @slots ||= Slots.new(@config.max_concurrent_requests)
-      return if slots.take { receive_bidirectional(stream) }
+      return if @slots.take { receive_bidirectional(stream) }
       stream.reset(ErrorCode::RequestRejected.value)
       stream.stop_sending(ErrorCode::RequestRejected.value)
       stream.close
     end
 
-    @slots : Slots?
-
     private def receive_bidirectional(stream) : Nil
       return stream.close unless type = stream_type?(FrameReader.new(stream))
       stream.read_timeout = nil
       handler = frame_handler?(type)
+      stream.release unless handler.try(&.holds_streams?)
       handler ? take_over(handler, type, stream) : close_with(unexpected_stream)
     end
 

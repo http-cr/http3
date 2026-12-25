@@ -19,6 +19,11 @@ module HTTP3
         stream.close
       end
 
+      # See `Extension#hold_streams?`.
+      #
+      # :nodoc:
+      property? holds_streams = false
+
       # For servers: answers a request for one of the `Extension#protocols`, with
       # `ConnectRequest#accept` or `ConnectRequest#refuse`. When this method
       # returns, the tunnel is closed.

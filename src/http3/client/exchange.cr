@@ -20,6 +20,8 @@ module HTTP3
       # Why the body could not be sent, if that is not the server's fault.
       @upload_error : Exception?
       @closed = false
+      # When the server should have begun to acknowledge the request.
+      @sent_at : Time::Instant?
 
       # Where the fiber that sends the body is.
       private enum UploadState
@@ -46,10 +48,17 @@ module HTTP3
         message.stream.write_timeout = @write_timeout
         message.reader.timeout = @read_timeout
         message.header_priority = Priority.parse(head.headers["Priority"])
+        @sent_at = Time.instant
         send(message, head)
         receive_response(message)
       rescue error : IO::Error
         raise upload_error || error
+      end
+
+      # Whether *error* is because the server has disappeared without a word.
+      def server_lost?(error : IO::Error) : Bool
+        sent_at = @sent_at
+        error.is_a?(IO::TimeoutError) && !sent_at.nil? && @connection.session.silent_since?(sent_at)
       end
 
       private def request_head : RequestHead

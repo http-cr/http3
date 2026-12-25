@@ -257,11 +257,60 @@ describe HTTP3::Extension do
       end
       expect_raises(QUIC::DatagramError) { tunnels[0].send_datagram(Bytes.new(size + 1)) }
       expect_raises(IO::TimeoutError) { tunnels[0].receive_datagram(1.millisecond) }
+      # Only the datagrams end.
+      tunnels[2].close_datagrams
+      tunnels[2].receive_datagram.should be_nil
+      expect_raises(IO::Error, "Closed stream") { tunnels[2].send_datagram(Bytes[1]) }
+      tunnels[2] << "still open"
+      tunnels[2].read_string(10).should eq "still open"
       waiting = in_fiber { tunnels[1].receive_datagram }
       Fiber.yield
       tunnels[1].close
       receive(waiting).should be_nil
       tunnels.each(&.close)
+    end
+  end
+
+  it "does not wait for sending a datagram when the tunnel is closed" do
+    with_server(NOTHING, extensions: {Toy.new}) do |port|
+      network = Network.new(port)
+      client = new_client(network.port, extensions: {Toy.new})
+      tunnel = connect(client)
+      tunnel.wait_accepted
+      network.drop = ->(_from_client : Bool, _data : Bytes) { true }
+      expect_raises(IO::TimeoutError) { loop { tunnel.send_datagram(Bytes.new(1000), timeout: 50.milliseconds) } }
+      sender = in_fiber { loop { tunnel.send_datagram(Bytes.new(1000)) } }
+      session = client.connection.session
+      eventually { session.synchronize { !session.@datagram_senders.empty? } }
+      tunnel.close
+      receive(sender).should(be_a(IO::Error)).message.should eq "Closed stream"
+      client.connection.closed?.should be_false
+      network.close
+      client.close
+    end
+  end
+
+  it "can pass datagrams to a block" do
+    server_toy = Toy.new
+    with_toys(server_toy) do |client|
+      tunnel = connect(client)
+      tunnel.wait_accepted
+      received = Channel(String).new(10)
+      tunnel.send_datagram("1".to_slice)
+      eventually { !tunnel.@datagrams.as(HTTP3::DatagramQueue).@channel.@queue.as(Deque(Bytes)).empty? }
+      tunnel.on_datagram do |data|
+        received.send(String.new(data))
+        raise "Oops"
+      end
+      # The exception harms nobody.
+      {"2", "3"}.each { |text| tunnel.send_datagram(text.to_slice) }
+      Array.new(3) { receive(received) }.should eq %w(1 2 3)
+      tunnel.close
+    end
+    with_toys(client_toy: Toy.new(datagrams: false)) do |client|
+      tunnel = connect(client)
+      expect_raises(QUIC::DatagramError) { tunnel.on_datagram { } }
+      tunnel.close
     end
   end
 
@@ -357,6 +406,71 @@ describe HTTP3::Extension do
         extension.started.get.should be <= limit
         release.close
         client.request(Raw.get("/")).status.should eq "200"
+      end
+    end
+  end
+
+  it "gets all streams that the peer opens at once, however few requests are handled at a time" do
+    toy = Toy.new
+    config = HTTP3::Config.new
+    config.max_concurrent_requests = 2
+    config.quic.max_streams_bidi = 50
+    with_server(NOTHING, config, extensions: {toy}) do |port|
+      RawClient.open(port) do |client|
+        # Together, so that they arrive before any was looked at.
+        streams = Array.new(50) { client.session.open_stream(timeout: LIMIT) }
+        streams.each_with_index { |stream, index| stream.write(Raw.join(Raw.varint(Toy::FRAME_TYPE), Raw.varint(index))) }
+        Array.new(50) { receive(toy.streams)[1] }.sort!.should eq (0_u64...50_u64).to_a
+      end
+    end
+  end
+
+  it "makes the peer wait until streams are released that are over, if it holds them" do
+    config = HTTP3::Config.new
+    config.quic.max_streams_bidi = 4
+    # With the control stream.
+    config.quic.max_streams_uni = 5
+    {true, false}.each do |hold|
+      toy = Toy.new(hold_streams: hold)
+      with_server(NOTHING, config, extensions: {toy}) do |port|
+        RawClient.open(port) do |client|
+          { {QUIC::StreamKind::Bidirectional, Toy::FRAME_TYPE}, {QUIC::StreamKind::Unidirectional, Toy::STREAM_TYPE} }.each do |kind, type|
+            taken = Array.new(4) do
+              client.session.open_stream(kind, timeout: LIMIT) { |stream| stream.write(Raw.join(Raw.varint(type), Raw.varint(1))) }
+              stream = receive(toy.streams)[2]
+              stream.gets_to_end.should eq ""
+              stream.close_write if kind.bidirectional?
+              stream
+            end
+            eventually { taken.all?(&.@over) }
+            if hold
+              client.session.drain(LIMIT)
+              client.session.open_stream?(kind).should be_nil
+              taken.each(&.release)
+            end
+            client.session.open_stream(kind, timeout: LIMIT).close
+          end
+        end
+      end
+    end
+  end
+
+  it "holds no streams but its own" do
+    config = HTTP3::Config.new
+    config.quic.max_streams_bidi = 2
+    config.quic.max_streams_uni = 4
+    with_server(NOTHING, config, extensions: {Toy.new(hold_streams: true)}) do |port|
+      RawClient.open(port) do |client|
+        10.times do
+          client.session.open_stream(timeout: LIMIT) do |stream|
+            stream.write(Raw.get("/"))
+            stream.close_write
+            Raw.read(stream).status.should eq "200"
+          end
+          # Of an unknown type, and without one.
+          client.session.open_stream(:unidirectional, timeout: LIMIT, &.write(Raw.varint(0x21)))
+          client.session.open_stream(:unidirectional, timeout: LIMIT).close
+        end
       end
     end
   end
