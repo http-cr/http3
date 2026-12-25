@@ -50,6 +50,24 @@ private class Failing < HTTP3::Extension
   end
 end
 
+# Shares connections with another.
+private class Neighbour < Toy
+  STREAM_TYPE = 0x55_u64
+  FRAME_TYPE  = 0x42_u64
+
+  def protocols : Enumerable(String)
+    {"neighbour"}
+  end
+
+  def stream_types : Enumerable(UInt64)
+    {STREAM_TYPE}
+  end
+
+  def frame_types : Enumerable(UInt64)
+    {FRAME_TYPE}
+  end
+end
+
 # Has a code of its own for frames in the wrong place.
 private class Strict < Picky
   def misplaced_frame_error : HTTP3::ErrorCode | UInt64
@@ -472,6 +490,43 @@ describe HTTP3::Extension do
           client.session.open_stream(:unidirectional, timeout: LIMIT).close
         end
       end
+    end
+  end
+
+  it "holds no streams of other extensions" do
+    use = ->(session : QUIC::Session, neighbour : Neighbour, count : Int32) do
+      { {QUIC::StreamKind::Bidirectional, Neighbour::FRAME_TYPE}, {QUIC::StreamKind::Unidirectional, Neighbour::STREAM_TYPE} }.each do |kind, type|
+        count.times do
+          session.open_stream(kind, timeout: LIMIT) { |stream| stream.write(Raw.join(Raw.varint(type), Raw.varint(1))) }
+          stream = receive(neighbour.streams)[2]
+          stream.gets_to_end.should eq ""
+          # But it does not close it.
+          stream.close_write if kind.bidirectional?
+        end
+      end
+    end
+    config = HTTP3::Config.new
+    config.quic.max_streams_bidi = 2
+    config.quic.max_streams_uni = 4
+    neighbour = Neighbour.new
+    with_server(NOTHING, config, extensions: {Toy.new(hold_streams: true), neighbour}) do |port|
+      RawClient.open(port) { |client| use.call(client.session, neighbour, 10) }
+    end
+    # The same in a client, which has the default limits.
+    sessions, neighbour = Channel(QUIC::Session).new(1), Neighbour.new
+    with_raw_server(->(session : QUIC::Session) { sessions.send(session) }, extensions: {Toy.new(hold_streams: true), neighbour}) do |client|
+      client.connection
+      use.call(receive(sessions), neighbour, 150)
+    end
+  end
+
+  it "learns only once that the connection goes away" do
+    toy = Toy.new
+    control = Raw.join(Raw.settings, Raw.frame(7, Raw.varint(8)), Raw.frame(7, Raw.varint(4)))
+    with_raw_server(->(_session : QUIC::Session) { }, control: control, extensions: {toy}) do |client|
+      client.connection
+      receive(toy.events).should eq "going away"
+      receive(toy.events).should eq "closed #{HTTP3::ErrorCode::NoError.value}"
     end
   end
 
