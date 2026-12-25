@@ -118,6 +118,40 @@ describe HTTP3::Client do
     end
   end
 
+  it "notices itself that a body is longer than announced" do
+    received = Channel(Int32 | IO::Error).new(1)
+    read = handler do |context|
+      received.send(context.request.body.as(IO).getb_to_end.size)
+    rescue error : IO::Error
+      received.send(error)
+    end
+    with_client(read) do |client|
+      first = true
+      body = ProducerIO.new do
+        # The server has the time to complain about it.
+        sleep 50.milliseconds unless first
+        first = false
+        Bytes.new(1000)
+      end
+      expect_raises(ArgumentError, "Content-Length is 1500, but the body has at least 2000 bytes") do
+        client.post("/", HTTP::Headers{"Content-Length" => "1500"}, body)
+      end
+      # The client gave up, instead of sending too much.
+      receive(received).should be_a QUIC::StreamReset
+    end
+  end
+
+  it "decompresses headers that arrived before the connection was closed" do
+    with_client(handler { }) do |client|
+      connection = client.connection
+      connection.close
+      connection.wait_closed(LIMIT)
+      eventually { http3_fibers.none?("HTTP3 connection") }
+      fields = connection.decode(0, Bytes[0, 0, 0xd1], Time.instant + LIMIT)
+      fields.to_a.should eq [{":method", "GET"}]
+    end
+  end
+
   it "does not swallow what goes wrong while reading the body of a request" do
     with_client(ECHO) do |client|
       calls = 0
@@ -146,6 +180,101 @@ describe HTTP3::Client do
         busy.should be_false
       end
     end
+  end
+
+  it "does not wait forever for a body that nobody wants" do
+    with_client(handler(&.response.respond_with_status(:payload_too_large))) do |client|
+      reader, writer = IO.pipe
+      writer << "x"
+      receive(in_fiber { client.post("/", body: reader).status_code }).should eq 413
+      # The fiber ends with its source.
+      http3_fibers.count("HTTP3 upload").should eq 1
+      writer.close
+      eventually { http3_fibers.none?("HTTP3 upload") }
+      reader.close
+
+      # One that never ends is no problem.
+      client.post("/", body: ProducerIO.new { Bytes.new(1000) }).status_code.should eq 413
+      http3_fibers.none?("HTTP3 upload").should be_true
+      # Files need no more time than they take.
+      File.open(__FILE__) { |file| client.post("/", body: file).status_code.should eq 413 }
+      client.get("/").status_code.should eq 413
+    end
+  end
+
+  it "asks for a fair share of the connection, unless told otherwise" do
+    with_client(handler { |context| context.response << context.request.headers["Priority"]? }) do |client|
+      headers = HTTP::Headers{"X-Own" => "1"}
+      client.get("/", headers).body.should eq "i"
+      headers.has_key?("Priority").should be_false
+      client.get("/", HTTP::Headers{"Priority" => "u=1"}).body.should eq "u=1"
+    end
+  end
+
+  it "is not held up by responses that are not read" do
+    with_client(handler { |context|
+      context.response.write(context.request.path == "/large" ? Bytes.new(2_000_000) : "small".to_slice)
+    }) do |client|
+      release = Channel(Nil).new
+      started = Channel(Nil).new
+      large = Array.new(20) do
+        in_fiber do
+          client.get("/large") do |response|
+            started.send(nil)
+            release.receive?
+            response.body_io.getb_to_end.size
+          end
+        end
+      end
+      20.times { receive(started) }
+      client.get("/").body.should eq "small"
+      release.close
+      large.each { |result| receive(result).should eq 2_000_000 }
+    end
+  end
+
+  it "is not held up by request bodies that are not read" do
+    release = Channel(Nil).new
+    with_client(handler { |context|
+      release.receive? if context.request.path == "/slow"
+      context.response << context.request.body.try(&.getb_to_end.size)
+    }) do |client, server|
+      slow = Array.new(20) { in_fiber { client.post("/slow", body: "x" * 600_000).body } }
+      eventually { server.connections[0]?.try { |connection| connection.session.buffered_bytes >= 20 * 260_000 } || false }
+      client.post("/", body: "x" * 300_000).body.should eq "300000"
+      release.close
+      slow.each { |result| receive(result).should eq "600000" }
+    end
+  end
+
+  it "stops reading responses that are larger than allowed" do
+    config = HTTP3::Config.new
+    config.max_response_body_size = 10_000
+    zeros = chain(HTTP::CompressHandler.new) { |context| context.response.write(Bytes.new(context.request.path[1..].to_i)) }
+    with_client(zeros, client_config: config) do |client|
+      {true, false}.each do |compress|
+        client.compress = compress
+        client.get("/10000").body.bytesize.should eq 10_000
+        # What counts is the size after decompression.
+        expect_raises(HTTP3::BodyTooLargeError, "exceeds 10000 bytes") { client.get("/10001") }
+        expect_raises(HTTP3::BodyTooLargeError) { client.get("/5000000", &.body_io.skip_to_end) }
+      end
+      client.get("/1").body.should eq "\0"
+    end
+  end
+
+  it "gives everyone who waits for a connection an error of their own" do
+    config = HTTP3::Config.new
+    config.quic.handshake_timeout = 100.milliseconds
+    socket = UDPSocket.new
+    socket.bind("127.0.0.1", 0)
+    client = new_client(socket.local_address.port, config: config)
+    waiting = Array.new(2) { in_fiber { client.get("/") } }
+    first, second = waiting.map { |result| receive(result).should be_a QUIC::ConnectionError }
+    first.message.should eq second.message
+    # Raising changes the backtrace.
+    first.should_not be second
+    socket.close
   end
 
   it "waits for the response as long as the request is being sent" do

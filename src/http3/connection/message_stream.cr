@@ -22,16 +22,31 @@ module HTTP3
       Done
     end
 
+    private enum Frame
+      None
+      Ignored
+      Headers
+      Data
+    end
+
     getter stream : QUIC::Stream
     getter connection : Connection
     getter trailers : HTTP::Headers?
     getter reader : FrameReader
+
+    @priority_mutex = Sync::Mutex.new
     # From the headers of the request.
-    property header_priority = Priority.new
+    @header_priority : Priority = Priority::SHARED
     # From a PRIORITY_UPDATE frame, which has precedence.
-    property updated_priority : Priority?
+    @updated_priority : Priority?
+    # From the handler, whatever the client says.
+    @chosen_priority : Priority?
 
     @phase = Phase::Head
+    # What is being read. If a timeout interrupts it, the next call goes on with it.
+    @frame = Frame::None
+    # Whether something of the headers was sent, so that the peer may refer to it.
+    @head_sent = false
     @failure : Exception?
     @ignored = 0_u64
     # The size of the content that was announced, and that was received.
@@ -45,7 +60,29 @@ module HTTP3
 
     # How urgent the response is to the client.
     def client_priority : Priority
-      @updated_priority || @header_priority
+      @priority_mutex.synchronize { @updated_priority || @header_priority }
+    end
+
+    # Applies the `Priority` header of the request.
+    def header_priority=(priority : Priority) : Nil
+      prioritize { @header_priority = priority }
+    end
+
+    # Applies a PRIORITY_UPDATE frame.
+    def updated_priority=(priority : Priority) : Nil
+      prioritize { @updated_priority = priority }
+    end
+
+    # Applies what the handler wants.
+    def chosen_priority=(priority : Priority) : Nil
+      prioritize { @chosen_priority = priority }
+    end
+
+    private def prioritize(&) : Nil
+      @priority_mutex.synchronize do
+        yield
+        @stream.priority = (@chosen_priority || @updated_priority || @header_priority).to_quic
+      end
     end
 
     def id : UInt64
@@ -59,8 +96,11 @@ module HTTP3
     def read_head(deadline : Time::Instant? = nil) : QPACK::Headers
       protect do
         @reader.deadline = deadline
-        type = next_frame || raise StreamError.new(missing_head, "Stream without headers")
-        raise @connection.unexpected(type) unless type.headers?
+        unless @frame.headers?
+          type = next_frame || raise StreamError.new(missing_head, "Stream without headers")
+          raise @connection.unexpected(type) unless type.headers?
+          @frame = Frame::Headers
+        end
         fields = read_fields(deadline)
         @reader.deadline = nil
         fields
@@ -100,26 +140,25 @@ module HTTP3
     # Whether nothing comes after the headers, as far as is known without waiting.
     def empty? : Bool
       protect do
-        finish_reading if @phase.content? && @reader.ended?
+        finish_reading if @phase.content? && @type.nil? && @reader.ended?
         @phase.done?
       end
     end
 
     private def next_content : Bool
-      while @reader.remaining == 0
+      until @frame.data? && @reader.remaining > 0
         return false if @phase.done?
+        if @frame.headers?
+          read_trailers
+          next
+        end
         type = next_frame
         case type
         when Nil
           finish_reading
         when .headers?
           raise @connection.unexpected(type) if @phase.trailers?
-          @trailers = begin
-            Fields.parse_trailers(read_fields(nil))
-          rescue error : QPACK::FieldSectionTooLargeError
-            raise StreamError.new(ErrorCode::ExcessiveLoad, "Too many trailers", cause: error)
-          end
-          @phase = Phase::Trailers
+          @frame = Frame::Headers
         else
           raise @connection.unexpected(type) if @phase.trailers?
           begin_data
@@ -128,9 +167,17 @@ module HTTP3
       true
     end
 
+    private def read_trailers : Nil
+      @trailers = Fields.parse_trailers(read_fields(nil))
+      @phase = Phase::Trailers
+    rescue error : QPACK::FieldSectionTooLargeError
+      raise StreamError.new(ErrorCode::ExcessiveLoad, "Too many trailers", cause: error)
+    end
+
     private def begin_data : Nil
       length = @reader.remaining
       return ignore(0) if length == 0
+      @frame = Frame::Data
       @ignored = 0
       if (expected = @expected) && length > expected - @received
         raise StreamError.new(ErrorCode::MessageError, "More content than announced")
@@ -148,13 +195,15 @@ module HTTP3
     # the stream.
     private def next_frame : FrameType?
       loop do
-        type = @type || @reader.type?
-        @type = nil
+        @reader.skip if @frame.ignored?
+        @frame = Frame::None
+        type = @type ||= @reader.type?
         return unless type
-        if @connection.frame_handler?(type)
-          raise ConnectionError.new(ErrorCode::FrameError, "Frame 0x#{type.to_s(16)} is not the first of its stream")
+        if code = @connection.misplaced_frame_error?(type)
+          raise ConnectionError.new(code, "Frame 0x#{type.to_s(16)} is not the first of its stream")
         end
         length = @reader.length
+        @type = nil
         case kind = FrameType.from_value?(type)
         when Nil               then ignore(length)
         when .data?, .headers? then return kind
@@ -170,7 +219,8 @@ module HTTP3
       # Huge lengths must not overflow.
       @ignored += Math.min(length, MAX_IGNORED) + FRAME_COST
       raise StreamError.new(ErrorCode::ExcessiveLoad, "Too many frames without content") if @ignored > MAX_IGNORED
-      @reader.skip
+      # Is skipped before the next one.
+      @frame = Frame::Ignored
     end
 
     private def read_fields(deadline) : QPACK::Headers
@@ -179,7 +229,14 @@ module HTTP3
         raise QPACK::FieldSectionTooLargeError.new("HEADERS frame of #{@reader.remaining} bytes")
       end
       section = @reader.payload(Int32::MAX)
-      @connection.decode(id, section, deadline || Time.instant + @connection.config.header_timeout)
+      @frame = Frame::None
+      begin
+        @connection.decode(id, section, deadline || Time.instant + @connection.config.header_timeout)
+      rescue error : IO::TimeoutError
+        # There is no second chance.
+        @failure = error
+        raise error
+      end
     end
 
     # Applies what an error means.
@@ -211,10 +268,22 @@ module HTTP3
 
     # Sends headers, and *content* right after them.
     def write_head(fields : QPACK::Headers, content : Bytes = Bytes.empty) : Nil
+      # Not worth the trouble if nobody wants it.
+      @stream.stop_code.try { |code| raise QUIC::StopSending.new(code) }
       section = @connection.encode(id, fields)
       buffer = IO::Memory.new(section.size + 32 + Math.min(content.size, COPY_SIZE))
       Connection.write_frame(buffer, FrameType::Headers, section)
-      content.empty? ? @stream.write(buffer.to_slice) : write_data(buffer, content)
+      complete_at = @stream.bytes_written + buffer.size
+      begin
+        content.empty? ? @stream.write(buffer.to_slice) : write_data(buffer, content)
+      ensure
+        if @stream.bytes_written >= complete_at
+          @head_sent = true
+        elsif !@head_sent
+          # Nobody will ever acknowledge it.
+          @connection.cancel_encoding(id)
+        end
+      end
     end
 
     # Sends content.

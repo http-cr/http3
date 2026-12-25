@@ -8,6 +8,14 @@ private def config(&) : HTTP3::Config
   config
 end
 
+# How many bytes are in use, not counting garbage.
+private def used_memory : Int64
+  # Finalizers run in the collection after the one that finds the garbage.
+  3.times { GC.collect }
+  stats = GC.stats
+  (stats.heap_size - stats.free_bytes).to_i64
+end
+
 private ECHO = handler do |context|
   body = context.request.body
   IO.copy(body, context.response) if body
@@ -19,11 +27,11 @@ describe "Limits of a server" do
       with_server(ECHO, config(&.header_timeout=(300.milliseconds))) do |port|
         RawClient.open(port) do |client|
           # Nothing yet, part of a frame, and one that trickles.
-          stalled = [Bytes.empty, Bytes[1, 0x20], Raw.get("/", {"a", "b" * 3000})[0, 50]].map { |content| client.send(content, fin: false) }
+          stalled = [Bytes.empty, Bytes[0x40], Bytes[1, 0x20], Raw.get("/", {"a", "b" * 3000})[0, 50]].map { |content| client.send(content, fin: false) }
           stalled[0].write_byte(1)
           trickle = in_fiber do
             loop do
-              stalled[2].write_byte('x'.ord.to_u8)
+              stalled[3].write_byte('x'.ord.to_u8)
               sleep 10.milliseconds
             end
           end
@@ -78,17 +86,29 @@ describe "Limits of a server" do
           client.request(Raw.get("/")).status.should eq "200"
           client.close_code.should eq Code::NoError.value
         end
+        # Datagrams and settings do not count.
+        RawClient.open(port, &.close_code.should(eq(Code::NoError.value)))
         # Even if there never was a request, or anything else.
         RawClient.open(port, control: nil, &.close_code.should(eq(Code::NoError.value)))
       end
     end
 
     it "does not close connections because of a request that takes long" do
-      with_client(handler { |context|
-        sleep 150.milliseconds
+      release = Channel(Nil).new
+      slow = handler do |context|
+        release.receive?
         context.response << "done"
-      }, config(&.idle_timeout=(30.milliseconds))) do |client|
-        client.get("/").body.should eq "done"
+      end
+      with_client(slow, config(&.idle_timeout=(20.milliseconds))) do |client, server|
+        response = in_fiber { client.get("/").body }
+        eventually { server.connections[0]?.try { |connection| connection.@active == 1 } || false }
+        connection = server.connections[0]
+        # Many times the idle timeout. It would be ending if it was idle.
+        sleep 200.milliseconds
+        connection.going_away?.should be_false
+        release.close
+        receive(response).should eq "done"
+        eventually { connection.closed? }
       end
     end
   end
@@ -114,16 +134,55 @@ describe "Limits of a server" do
 
     it "does not hold bodies in memory" do
       release = Channel(Nil).new
-      with_server(handler { |_| release.receive? }) do |port, server|
+      busy = handler { |context| release.receive? if context.request.method == "POST" }
+      with_server(busy) do |port, server|
         RawClient.open(port) do |client|
-          stream = client.send(Raw.post, fin: false)
-          stream.write_timeout = 100.milliseconds
-          expect_raises(IO::TimeoutError) { loop { stream.write(Raw.data(Bytes.new(50_000))) } }
-          # What the client may keep for sending again is not at the server.
-          (server.config.quic.stream_window + client.session.config.send_buffer_size).should be < 2_000_000
+          client.request(Raw.get("/warm")).status.should eq "200"
+          before = used_memory
+          data = Raw.data(Bytes.new(50_000))
+          20.times do
+            stream = client.send(Raw.post, fin: false)
+            stream.write_timeout = LIMIT
+            spawn { loop { stream.write(data) } rescue nil }
+          end
+          # As much as fits into their windows.
+          session = server.connections[0].session
+          window = server.config.quic.stream_window
+          eventually { session.buffered_bytes >= 20 * (window - 1000) }
+          session.buffered_bytes.should be <= 20 * window
+          # The client is in the same process, and has buffers as well.
+          limit = 20 * (window + client.session.config.send_buffer_size)
+          (used_memory - before).should be < 2 * limit
+          # Requests without a body still work.
           release.close
+          client.request(Raw.get("/")).status.should eq "200"
         end
       end
+    end
+  end
+
+  it "does not hold much for clients that do not read responses" do
+    large = Bytes.new(4_000_000)
+    config = config(&.quic.memory_limit=(4_000_000_i64))
+    with_server(handler { |context| context.response.write(large) if context.request.path == "/large" }, config) do |port, server|
+      client_config = QUIC::Config.new
+      client_config.stream_window = client_config.max_stream_window = 100
+      clients = Array.new(4) { RawClient.new(port, Raw.settings, client_config) }
+      clients.each(&.request(Raw.get("/")).status.should(eq("200")))
+      before = used_memory
+      clients.each { |client| 100.times { client.send(Raw.get("/large")) } }
+      sessions = server.connections.map(&.session)
+      eventually { sessions.all? { |session| session.@endpoint.budget.used > 3_000_000 } }
+      # More than the limit only by what is guaranteed.
+      sessions.sum(&.buffered_bytes).should be <= 4_000_000 + 400 * 4096
+      # With 128 KB for each, it would be more than 50 MB.
+      (used_memory - before).should be < 25_000_000
+      # Others are served.
+      newcomer = new_client(port)
+      newcomer.get("/large").body.bytesize.should eq 4_000_000
+      newcomer.close
+      clients.each(&.session.close)
+      eventually { sessions[0].@endpoint.budget.used == 0 }
     end
   end
 
@@ -174,6 +233,35 @@ describe "Limits of a server" do
           eventually { client.request(Raw.get("/")).status == "200" rescue false }
         end
       end
+    end
+  end
+
+  it "disconnects clients that do not read what others depend on" do
+    config = config(&.header_timeout=(100.milliseconds))
+    config.quic.send_buffer_size = 1
+    names = handler { |context| context.response.headers["X-New"] = "x" * 500 }
+    with_server(names, config) do |port|
+      client_config = QUIC::Config.new
+      client_config.stream_window = client_config.max_stream_window = 60
+      # With a dynamic table, but without reading the instructions for it.
+      RawClient.open(port, control: Raw.settings({1 => 4096}), config: client_config) do |client|
+        spawn { 4.times { client.request(Raw.get("/")) } rescue nil }
+        client.close_code.should eq Code::ExcessiveLoad.value
+      end
+    end
+  end
+
+  it "does not leave requests waiting for a connection that is over" do
+    config = config(&.header_timeout=(1.hour))
+    with_server(ECHO, config) do |port, server|
+      RawClient.open(port) do |client|
+        # Needs the first entry of the dynamic table.
+        client.send(Raw.frame(1, Bytes[2, 0, 0x80]))
+        eventually { server.connections[0]?.try { |connection| connection.@requests.size == 1 } || false }
+        eventually { server.connections[0].@decoder.blocked_stream_count == 1 }
+      end
+      eventually { server.connections.empty? }
+      eventually { http3_fibers.none?("HTTP3 request") }
     end
   end
 

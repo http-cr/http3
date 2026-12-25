@@ -13,7 +13,7 @@ module HTTP3
         message.begin_content(length)
         limit = @config.max_request_body_size
         if limit && length && length > limit
-          return respond(response, message) { response.respond_with_status(:payload_too_large) }
+          return respond(response, message, nil) { response.respond_with_status(:payload_too_large) }
         end
         unless message.empty?
           body = Body.new(message, limit) { send_continue(head, response) }
@@ -21,7 +21,7 @@ module HTTP3
         request = Request.new(head, message, body)
         context = HTTP::Server::Context.new(request, response,
           remote_address: message.connection.session.remote_address, local_address: message.connection.session.local_address)
-        respond(response, message) { @handler.call(context) }
+        respond(response, message, body) { @handler.call(context) }
       end
 
       # Clients may wait for this before they send the body.
@@ -32,7 +32,7 @@ module HTTP3
 
       # Runs the block, and sees to it that there is a response, or that the client
       # knows that there is none.
-      private def respond(response, message, &) : Nil
+      private def respond(response, message, body, &) : Nil
         code = ErrorCode::InternalError
         Log.with_context do
           begin
@@ -42,25 +42,34 @@ module HTTP3
           rescue error : HTTP::Server::ClientError
             Log.debug(exception: error.cause) { error.message }
           rescue error
-            code = ErrorCode::RequestCancelled if error.is_a?(QUIC::StreamReset)
-            fail(response, error)
+            status = status_for(error, body)
+            code = ErrorCode::RequestCancelled unless status
+            fail(response, status) if status
           end
         end
       ensure
         message.reset(code || ErrorCode::InternalError) unless response.complete?
       end
 
-      private def fail(response, error) : Nil
-        case error
-        when StreamError, QUIC::Error
-          # The client is to blame, or gone.
-          return Log.debug(exception: error) { "Request failed" }
-        when BodyTooLargeError then status = HTTP::Status::PAYLOAD_TOO_LARGE
-        when IO::TimeoutError  then status = HTTP::Status::REQUEST_TIMEOUT
+      # What to answer when the handler raised *error*. Nil if there is nobody who could
+      # get the answer.
+      #
+      # The client is to blame only for what went wrong when reading its *body*. The
+      # handler may use other streams and connections, which can fail just the same.
+      private def status_for(error, body) : HTTP::Status?
+        if body && body.caused?(error)
+          Log.debug(exception: error) { "Request failed" }
+          case body.failure
+          when BodyTooLargeError then HTTP::Status::PAYLOAD_TOO_LARGE
+          when IO::TimeoutError  then HTTP::Status::REQUEST_TIMEOUT
+          end
         else
-          status = HTTP::Status::INTERNAL_SERVER_ERROR
           Log.error(exception: error) { "Unhandled exception on HTTP::Handler" }
+          HTTP::Status::INTERNAL_SERVER_ERROR
         end
+      end
+
+      private def fail(response, status) : Nil
         return if response.closed? || response.headers_sent?
         begin
           response.respond_with_status(status)

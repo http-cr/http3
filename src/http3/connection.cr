@@ -29,13 +29,18 @@ module HTTP3
     @peer_settings_known = Channel(Nil).new
     @peer_streams = Set(StreamType).new
     @unidirectional = 0
+    # Closed when nothing more will be read from the control stream.
+    @control_ended = Channel(Nil).new
 
     @extensions = [] of Extension::Handler
     @stream_handlers = {} of UInt64 => Extension::Handler
     @frame_handlers = {} of UInt64 => Extension::Handler
     @protocol_handlers = {} of String => Extension::Handler
+    @misplaced_frame_errors = {} of UInt64 => ErrorCode | UInt64
     # Nil if datagrams are not enabled.
     @datagrams : DatagramRouter?
+    # Streams of the peer with instructions for compressing headers. `#run` reads them.
+    @qpack_streams = {} of Int64 => StreamType
 
     # Requests in progress.
     @active = 0
@@ -91,7 +96,7 @@ module HTTP3
       stream = session.open_stream(:unidirectional, timeout: config.header_timeout)
       # Everything else depends on them.
       stream.priority = QUIC::Priority.new(0)
-      stream.write_timeout = 1.minute
+      stream.write_timeout = config.header_timeout
       buffer = IO::Memory.new
       Varint.write(buffer, type.value)
       yield buffer
@@ -177,8 +182,11 @@ module HTTP3
     # :nodoc:
     def run(extensions : Enumerable(Extension)) : Nil
       attach(extensions)
-      while stream = accept_stream
-        stream.bidirectional? ? accept_bidirectional(stream) : accept_unidirectional(stream)
+      while arrival = next_arrival
+        case arrival
+        in Bytes        then route_datagram(arrival)
+        in QUIC::Stream then handle_stream(arrival)
+        end
       end
     ensure
       finish
@@ -190,12 +198,23 @@ module HTTP3
         handler = extension.attach(self)
         @extensions << handler
         extension.stream_types.each { |type| @stream_handlers[type] = handler }
-        extension.frame_types.each { |type| @frame_handlers[type] = handler }
+        extension.frame_types.each do |type|
+          @frame_handlers[type] = handler
+          @misplaced_frame_errors[type] = extension.misplaced_frame_error
+        end
         extension.protocols.each { |protocol| @protocol_handlers[protocol] = handler }
       end
       ready
-      if datagrams = @datagrams
-        spawn(name: "HTTP3 datagrams") { receive_datagrams(datagrams) }
+    end
+
+    # A new stream, or one with instructions.
+    private def handle_stream(stream) : Nil
+      if type = @mutex.synchronize { @qpack_streams[stream.id]? }
+        critical(type) { receive_instructions(stream, type) }
+      elsif stream.bidirectional?
+        accept_bidirectional(stream)
+      else
+        accept_unidirectional(stream)
       end
     end
 
@@ -204,9 +223,9 @@ module HTTP3
     end
 
     # Ends the connection if nothing happens for too long.
-    private def accept_stream : QUIC::Stream?
+    private def next_arrival : QUIC::Stream | Bytes | Nil
       loop do
-        return @session.accept_stream(idle_time_left)
+        return @session.next_arrival(idle_time_left)
       rescue IO::TimeoutError
         end_idle
       end
@@ -231,6 +250,7 @@ module HTTP3
 
     private def finish : Nil
       @peer_settings_known.close
+      @control_ended.close unless @mutex.synchronize { @peer_streams.includes?(StreamType::Control) }
       @decoder.close
       @datagrams.try(&.close)
       drained = @mutex.synchronize { @drained.tap { @drained = nil } }
@@ -277,7 +297,7 @@ module HTTP3
       drained = @mutex.synchronize do
         @active -= 1
         @last_active = Time.instant
-        next unless @active == 0
+        next unless idle?
         channel = @drained
         @drained = nil
         channel
@@ -285,11 +305,16 @@ module HTTP3
       drained.try(&.close)
     end
 
+    # Whether there are no requests. Called with the lock held.
+    private def idle? : Bool
+      @active == 0
+    end
+
     # Waits until there are no requests. Returns false if there still are after
     # *timeout*.
     protected def wait_drained(timeout : Time::Span) : Bool
       drained = @mutex.synchronize do
-        return true if @active == 0
+        return true if idle?
         @drained ||= Channel(Nil).new
       end
       select
@@ -328,7 +353,13 @@ module HTTP3
       raise QUIC::ConnectionError.new(@session.wait_closed) if closed?
       raise Error.new("The stream was abandoned", cause: error)
     ensure
+      acknowledge
+    end
+
+    private def acknowledge : Nil
       write_critical { @decoder.write_instructions(@decoder_stream) }
+    rescue QUIC::ConnectionError
+      # Nobody has to know any more. What was received still counts.
     end
 
     # Tells the peer that headers on the stream *id* may not have been
@@ -337,9 +368,7 @@ module HTTP3
     # :nodoc:
     def cancel_decoding(id : UInt64) : Nil
       @decoder.cancel_stream(id)
-      write_critical { @decoder.write_instructions(@decoder_stream) }
-    rescue QUIC::ConnectionError
-      # Nobody has to know any more.
+      acknowledge
     end
 
     private def write_critical(&) : Nil
@@ -356,9 +385,24 @@ module HTTP3
       write_critical { @control_mutex.synchronize { @control.write(frame.to_slice) } }
     end
 
+    # Forgets headers for the stream *id* that were compressed but not sent.
+    #
+    # :nodoc:
+    def cancel_encoding(id : UInt64) : Nil
+      @encoder.cancel_stream(id, sent: false)
+    end
+
     # :nodoc:
     def frame_handler?(type : UInt64) : Extension::Handler?
       @frame_handlers[type]?
+    end
+
+    # What to close the connection with if a frame of an extension is not the first of
+    # its stream. Nil for other frames.
+    #
+    # :nodoc:
+    def misplaced_frame_error?(type : UInt64) : ErrorCode | UInt64 | Nil
+      @misplaced_frame_errors[type]?
     end
 
     # Gives a stream to an extension.
@@ -375,11 +419,26 @@ module HTTP3
       case error
       when ConnectionError then return close_with(error)
       when StreamError     then code = error.code
-      when QUIC::Error     then Log.debug(exception: error) { "#{handler.class} gives up on a stream" }
-      else                      Log.error(exception: error) { "Unhandled exception in #{handler.class}" }
+      else
+        if ended_with?(stream, error)
+          Log.debug(exception: error) { "#{handler.class} gives up on a stream" }
+        else
+          Log.error(exception: error) { "Unhandled exception in #{handler.class}" }
+        end
       end
       stream.reset(code) if stream.writable?
       stream.stop_sending(code) if stream.readable?
+    end
+
+    # Whether *error* says no more than that the peer gave up on *stream*, or that the
+    # connection is over. An extension can use others, which may fail as well.
+    private def ended_with?(stream, error) : Bool
+      case error
+      when QUIC::StreamReset     then stream.reset_code == error.code
+      when QUIC::StopSending     then stream.stop_code == error.code
+      when QUIC::ConnectionError then closed?
+      else                            false
+      end
     end
 
     # Streams of the peer.
@@ -411,14 +470,25 @@ module HTTP3
       if handler = @stream_handlers[type]?
         return take_over(handler, type, stream)
       end
-      case StreamType.from_value?(type)
-      when Nil             then stream.stop_sending(ErrorCode::StreamCreationError.value)
-      when .control?       then critical(stream, :control) { receive_control(reader) }
-      when .qpack_encoder? then critical(stream, :qpack_encoder) { receive_encoder_instructions(stream) }
-      when .qpack_decoder? then critical(stream, :qpack_decoder) { receive_decoder_instructions(stream) }
-      when .push?          then close_with(push_stream_error)
+      case kind = StreamType.from_value?(type)
+      when Nil       then stream.stop_sending(ErrorCode::StreamCreationError.value)
+      when .control? then critical(kind) { claim(kind); control_stream(reader) }
+      when .push?    then close_with(push_stream_error)
+      else                return critical(kind) { claim(kind); watch(stream, kind) }
       end
       stream.close
+    end
+
+    # There can be only one stream of each type.
+    private def claim(type : StreamType) : Nil
+      return if @mutex.synchronize { @peer_streams.add?(type) }
+      raise ConnectionError.new(ErrorCode::StreamCreationError, "Second #{type} stream")
+    end
+
+    # Leaves *stream* to `#run`, to save a fiber.
+    private def watch(stream, type) : Nil
+      @mutex.synchronize { @qpack_streams[stream.id] = type }
+      @session.watch(stream)
     end
 
     # Streams may end before it is clear what they are for.
@@ -431,12 +501,8 @@ module HTTP3
     end
 
     # Runs the block, which handles a stream that must not end.
-    private def critical(stream, type : StreamType, &) : Nil
-      unless @mutex.synchronize { @peer_streams.add?(type) }
-        raise ConnectionError.new(ErrorCode::StreamCreationError, "Second #{type} stream")
-      end
+    private def critical(type : StreamType, &) : Nil
       yield
-      raise ConnectionError.new(ErrorCode::ClosedCriticalStream, "The #{type} stream ended")
     rescue error : ConnectionError
       close_with(error)
     rescue error : QPACK::ConnectionError
@@ -447,23 +513,32 @@ module HTTP3
       # The connection is over.
     end
 
-    private def receive_encoder_instructions(stream) : Nil
+    private def ended(type : StreamType) : ConnectionError
+      ConnectionError.new(ErrorCode::ClosedCriticalStream, "The #{type} stream ended")
+    end
+
+    # Handles the instructions that have arrived. Does not wait for more.
+    private def receive_instructions(stream, type) : Nil
       buffer = uninitialized UInt8[4096]
-      while (size = stream.read(buffer.to_slice)) > 0
-        @decoder.process_encoder_instructions(buffer.to_slice[0, size])
-        write_critical { @decoder.write_instructions(@decoder_stream) }
+      size = stream.read(buffer.to_slice)
+      raise ended(type) if size == 0
+      instructions = buffer.to_slice[0, size]
+      if type.qpack_encoder?
+        @decoder.process_encoder_instructions(instructions)
+        acknowledge
+      else
+        @encoder.process_decoder_instructions(instructions)
       end
     end
 
-    private def receive_decoder_instructions(stream) : Nil
-      buffer = uninitialized UInt8[1024]
-      while (size = stream.read(buffer.to_slice)) > 0
-        @encoder.process_decoder_instructions(buffer.to_slice[0, size])
-      end
+    private def control_stream(reader) : Nil
+      receive_control(reader)
+    ensure
+      @control_ended.close
     end
 
     private def receive_control(reader) : Nil
-      return unless type = reader.type?
+      type = reader.type? || raise ended(:control)
       raise ConnectionError.new(ErrorCode::MissingSettings, "The control stream begins with frame 0x#{type.to_s(16)}") unless type == FrameType::Settings.value
       reader.length
       apply(Settings.parse(reader.payload(Settings::MAX_SIZE)))
@@ -480,6 +555,7 @@ module HTTP3
         else                                                   raise unexpected(kind)
         end
       end
+      raise ended(:control)
     end
 
     private def apply(settings) : Nil
@@ -515,10 +591,15 @@ module HTTP3
 
     # Datagrams.
 
-    private def receive_datagrams(datagrams) : Nil
-      while data = @session.receive_datagram
-        datagrams.route(data)
-      end
+    # How many datagrams that belong to requests (RFC 9297) were received and dropped:
+    # because they were not taken in time, came long before their request, or after its
+    # end. See also `Tunnel#dropped_datagrams`.
+    def dropped_datagrams : UInt64
+      @session.dropped_datagrams + (@datagrams.try(&.dropped) || 0_u64)
+    end
+
+    private def route_datagram(data) : Nil
+      @datagrams.try(&.route(data))
     rescue error : ConnectionError
       close_with(error)
     end
@@ -527,7 +608,7 @@ module HTTP3
     # enabled.
     #
     # :nodoc:
-    def open_datagrams(id : UInt64) : Channel(Bytes)?
+    def open_datagrams(id : UInt64) : DatagramQueue?
       @datagrams.try(&.open(id))
     end
 

@@ -49,6 +49,10 @@ describe "Priorities of responses" do
     overtaken(prioritized("/low", "u=1"), prioritized("/high", "u=5")) { }.should be > SIZE // 3 * 2
   end
 
+  it "are shared evenly if the client says nothing" do
+    overtaken { }.should be_close(SIZE, SIZE // 3)
+  end
+
   it "are shared evenly if both are incremental" do
     overtaken(prioritized("/low", "i"), prioritized("/high", "i")) { }.should be_close(SIZE, SIZE // 3)
   end
@@ -74,6 +78,28 @@ describe "Priorities of responses" do
         receive(seen).should eq 6
         client.request(Raw.get("/", {"priority", "u=2"}))
         receive(seen).should eq 2
+      end
+    end
+  end
+
+  it "are up to the handler, whatever PRIORITY_UPDATE frames say" do
+    decided, go = Channel(Nil).new, Channel(Nil).new
+    results = Channel(QUIC::Priority).new(1)
+    decide = handler do |context|
+      response = context.response.as(HTTP3::Server::Response)
+      response.priority = HTTP3::Priority.new(7)
+      decided.send(nil)
+      go.receive
+      results.send(response.@message.stream.priority)
+    end
+    with_server(decide) do |port, server|
+      RawClient.open(port) do |client|
+        client.send(Raw.get("/"))
+        receive(decided)
+        client.control.write(Raw.frame(0xf0700, "\0u=0"))
+        eventually { server.connections[0].@requests[0_u64].client_priority.urgency == 0 }
+        go.send(nil)
+        receive(results).should eq QUIC::Priority.new(7, incremental: false)
       end
     end
   end

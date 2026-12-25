@@ -10,15 +10,20 @@ module HTTP3
     private MAX_QUARTER_ID = (1_u64 << 60) - 1
 
     @mutex = Sync::Mutex.new
-    @queues = {} of UInt64 => Channel(Bytes)
+    @queues = {} of UInt64 => DatagramQueue
     @early = Deque({UInt64, Bytes}).new
-    # The first stream that was not opened yet.
-    @next_id = 0_u64
+    @streams = StreamLog.new
+    @dropped = 0_u64
     @closed = false
 
     # If *early*, datagrams for requests to come are kept.
     def initialize(@capacity : Int32, *, early : Bool)
       @early_allowed = early
+    end
+
+    # How many datagrams were dropped, for whatever reason.
+    def dropped : UInt64
+      @mutex.synchronize { @dropped }
     end
 
     # Raises `ConnectionError` if *data* does not say which request it is for.
@@ -35,23 +40,34 @@ module HTTP3
       @mutex.synchronize do
         if queue = @queues[id]?
           push(queue, payload)
-        elsif @early_allowed && id >= @next_id
-          @early.shift if @early.size >= MAX_EARLY
+        elsif @early_allowed && @streams.expected?(id)
+          drop_early if @early.size >= MAX_EARLY
           @early.push({id, payload})
+        else
+          @dropped += 1
         end
       end
     end
 
-    # Starts to keep the datagrams for the stream *id*. The channel is closed by
+    private def push(queue, payload) : Nil
+      @dropped += 1 if queue.push(payload)
+    end
+
+    private def drop_early : Nil
+      @early.shift
+      @dropped += 1
+    end
+
+    # Starts to keep the datagrams for the stream *id*. The queue is closed by
     # `#close`.
-    def open(id : UInt64) : Channel(Bytes)
+    def open(id : UInt64) : DatagramQueue
       @mutex.synchronize do
-        queue = Channel(Bytes).new(@capacity)
+        queue = DatagramQueue.new(@capacity)
         if @closed
           queue.close
           return queue
         end
-        @next_id = Math.max(@next_id, id + 4)
+        @streams.add(id)
         @queues[id] = queue
         @early.reject! do |early_id, payload|
           push(queue, payload) if early_id == id
@@ -62,24 +78,8 @@ module HTTP3
     end
 
     # What `#open` returned for the stream *id*.
-    def [](id : UInt64) : Channel(Bytes)
+    def [](id : UInt64) : DatagramQueue
       @mutex.synchronize { @queues[id] }
-    end
-
-    # Drops the oldest if there are too many. Only called with the lock held, so
-    # nobody else adds anything.
-    private def push(queue, payload) : Nil
-      loop do
-        select
-        when queue.send(payload)
-          return
-        else
-        end
-        select
-        when queue.receive?
-        else
-        end
-      end
     end
 
     # Forgets datagrams for the stream *id*, now and later.

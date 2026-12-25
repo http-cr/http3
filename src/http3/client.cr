@@ -34,7 +34,12 @@ module HTTP3
   # * There is no `Connection` header, and no `dns_timeout`.
   # * If the response has begun before the request body was sent, it is available at
   #   once. The rest of the body is sent meanwhile, by another fiber, which has ended
-  #   when the method returns.
+  #   when the method returns, so that you can use the body for something else. Only if
+  #   the server does not want the rest, and the fiber waits for more than a second for
+  #   an `IO` like a socket or pipe to provide more, does it go on until that has some,
+  #   or is closed.
+  # * Requests ask the server to share the connection fairly among responses, with the
+  #   header `Priority: i`. Set another one (see `Priority`) to change that.
   # * Requests that the server has certainly not processed are sent again on a new
   #   connection, if their body can be read again.
   class Client < HTTP::Client
@@ -149,6 +154,8 @@ module HTTP3
         rescue error : IO::Error
           exchange.close
           raise error unless attempt < MAX_ATTEMPTS && exchange.repeatable?(error) && body.rewind
+          # GOAWAY may be on its way.
+          connection.retire if exchange.rejected?(error)
           Log.debug(exception: error) { "Trying again: #{request.method} #{request.resource}" }
         rescue error
           exchange.close

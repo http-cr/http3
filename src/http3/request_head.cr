@@ -2,6 +2,8 @@ module HTTP3
   # What a request begins with. The parts that HTTP/3 sends as pseudo-headers,
   # like `:method`, are kept apart from the `#headers`.
   class RequestHead
+    include NeverIndexed
+
     getter method : String
     # Nil only for CONNECT without `#protocol`.
     getter scheme : String?
@@ -38,15 +40,17 @@ module HTTP3
       else
         raise Fields.malformed("#{method} with :protocol") if protocol && method != "CONNECT"
         raise Fields.malformed("Request without valid :scheme") unless scheme && HTTP.valid_token?(scheme)
-        raise Fields.malformed("Request without valid :path") unless path && valid_path?(path, method, scheme)
+        raise Fields.malformed("Request without valid :path") unless path && valid_path?(path, method)
       end
       raise Fields.malformed("Invalid :protocol") if protocol && !HTTP.valid_token?(protocol)
-      new(method, authority: complete_authority(authority, headers), path: path, scheme: scheme, protocol: protocol, headers: headers)
+      head = new(method, authority: complete_authority(authority, headers), path: path, scheme: scheme, protocol: protocol, headers: headers)
+      head.never_index(Fields.never_indexed(fields))
+      head
     end
 
-    private def self.valid_path?(path, method, scheme) : Bool
-      return false if path.empty? || path.each_byte.any? { |byte| !(0x21 <= byte <= 0x7e) }
-      return true unless scheme.in?("http", "https")
+    # Handlers do not look at the scheme, so there are no exceptions for others.
+    private def self.valid_path?(path, method) : Bool
+      return false if path.each_byte.any? { |byte| !(0x21 <= byte <= 0x7e) }
       path.starts_with?('/') || (path == "*" && method == "OPTIONS")
     end
 
@@ -76,7 +80,7 @@ module HTTP3
       fields.add(":authority", @authority)
       @path.try { |path| fields.add(":path", path) }
       @protocol.try { |protocol| fields.add(":protocol", protocol) }
-      Fields.append(fields, @headers, except: "host")
+      Fields.append(fields, @headers, except: "host", never_indexed: never_indexed)
       fields
     end
 

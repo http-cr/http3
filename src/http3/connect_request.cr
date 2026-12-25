@@ -8,7 +8,7 @@ module HTTP3
     getter response : ResponseHead?
 
     # :nodoc:
-    def initialize(@connection, @message : MessageStream, @head, @datagrams : Channel(Bytes)?)
+    def initialize(@connection, @message : MessageStream, @head, @datagrams : DatagramQueue?)
     end
 
     # The ID of the stream, which other streams and datagrams refer to.

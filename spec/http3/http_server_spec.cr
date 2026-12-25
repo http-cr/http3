@@ -98,6 +98,21 @@ describe "HTTP::Server together with HTTP3::Server" do
     end
   end
 
+  it "gives up if the HTTP3::Server cannot run" do
+    http3 = HTTP3::Server.new(Fixtures.server_context, handler { })
+    http3.bind("127.0.0.1", 0)
+    spawn { http3.listen }
+    eventually { http3.listening? }
+    server = HTTP::Server.new { }
+    server.bind(http3.listener)
+    Log.capture("http3") do |logs|
+      # Would never return, and never let another fiber run.
+      server.listen
+      logs.check(:error, /cannot run/)
+    end
+    http3.close
+  end
+
   it "needs an address" do
     expect_raises(HTTP3::Error, "not bound") { HTTP3::Server.new(Fixtures.server_context, handler { }).listener }
   end

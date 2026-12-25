@@ -38,15 +38,44 @@ module HTTP3
     end
 
     def read(slice : Bytes) : Int32
-      prepare
-      size = @message.read(slice)
-      count(size)
-      size
+      watch do
+        prepare
+        size = @message.read(slice)
+        count(size)
+        size
+      end
     end
 
     def peek : Bytes
-      prepare
-      @message.peek
+      watch do
+        prepare
+        @message.peek
+      end
+    end
+
+    # The last error that reading raised.
+    #
+    # :nodoc:
+    getter failure : Exception?
+
+    # Whether *error* is that, or was raised because of it.
+    #
+    # :nodoc:
+    def caused?(error : Exception) : Bool
+      return false unless failure = @failure
+      cause = error
+      while cause
+        return true if cause.same?(failure)
+        cause = cause.cause
+      end
+      false
+    end
+
+    private def watch(&)
+      yield
+    rescue error : IO::Error
+      @failure = error
+      raise error
     end
 
     private def prepare : Nil

@@ -11,7 +11,7 @@ module HTTP3
   # connection is over.
   class Tunnel < IO
     getter connection : Connection
-    @closed = false
+    @closed = Atomic(Bool).new(false)
     @response : ResponseHead?
     # Only one fiber may wait for the response.
     @response_mutex = Sync::Mutex.new
@@ -19,7 +19,7 @@ module HTTP3
     # :nodoc:
     #
     # *datagrams* are nil if they are not enabled. The block is called at the end.
-    def initialize(@connection, @message : MessageStream, @datagrams : Channel(Bytes)?, @response = nil, &@on_close : ->)
+    def initialize(@connection, @message : MessageStream, @datagrams : DatagramQueue?, @response = nil, &@on_close : ->)
       @message.reader.timeout = nil
       @message.stream.write_timeout = nil
     end
@@ -135,15 +135,14 @@ module HTTP3
     # Ends both directions. What was written is still sent. Whoever waits for
     # something of the tunnel wakes up.
     def close : Nil
-      return if @closed
-      @closed = true
+      return if @closed.swap(true)
       @connection.close_datagrams(id)
       @message.close
       @on_close.call
     end
 
     def closed? : Bool
-      @closed
+      @closed.get
     end
 
     # Changes how the tunnel shares the connection with other requests.
@@ -190,16 +189,17 @@ module HTTP3
     # `QUIC::DatagramError` if this side has not enabled datagrams.
     #
     # If the application is too slow, the oldest are dropped, see
-    # `Config#datagram_queue`.
+    # `Config#datagram_queue` and `#dropped_datagrams`.
     def receive_datagram(timeout : Time::Span? = nil) : Bytes?
       queue = @datagrams || raise QUIC::DatagramError.new("HTTP datagrams are not enabled")
-      return queue.receive? unless timeout
-      select
-      when data = queue.receive?
-        data
-      when timeout(timeout)
-        raise IO::TimeoutError.new("No datagram arrived")
-      end
+      queue.shift?(timeout)
+    end
+
+    # How many datagrams of this tunnel were received, but dropped because the
+    # application did not take them in time. `Connection#dropped_datagrams` also
+    # counts those that were lost otherwise.
+    def dropped_datagrams : UInt64
+      @datagrams.try(&.dropped) || 0_u64
     end
 
     # Waits until the peer has ended the tunnel in any way, or the connection is

@@ -5,6 +5,13 @@ module HTTP3
     # Provides the connection, and makes a new one when necessary. Any number of
     # fibers can wait for the same.
     class Connector
+      # How often to try again when a server is closed at the wrong moment.
+      private MAX_ATTEMPTS = 3
+
+      # Error codes of QUIC (RFC 9000 section 20.1).
+      private CONNECTION_REFUSED = 0x2_u64
+      private APPLICATION_ERROR  = 0xc_u64
+
       # A connection that is being made.
       private class Attempt
         getter done = Channel(Nil).new
@@ -66,7 +73,31 @@ module HTTP3
         attempt
       end
 
+      # A server that is closed says so to clients that are about to connect. There may
+      # be another in its place.
       private def connect : ClientConnection
+        attempt = 0
+        loop do
+          attempt += 1
+          return establish
+        rescue error : QUIC::ConnectionError
+          raise error unless attempt < MAX_ATTEMPTS && closing?(error.reason)
+        end
+      end
+
+      # Whether the server has nothing against the connection, but does not want any.
+      private def closing?(reason) : Bool
+        return false unless reason.kind.remote?
+        if reason.application?
+          reason.code == ErrorCode::NoError.value
+        else
+          # The code of the application is not sent before the handshake is complete
+          # (RFC 9000 section 10.2.3).
+          reason.code.in?(CONNECTION_REFUSED, APPLICATION_ERROR)
+        end
+      end
+
+      private def establish : ClientConnection
         session = @client.connect(@host, @port)
         begin
           ClientConnection.start(session, @config, @settings, @extensions)

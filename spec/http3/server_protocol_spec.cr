@@ -47,6 +47,7 @@ describe HTTP3::ServerConnection do
       "an empty :authority"               => changed(":authority", ""),
       "userinfo in :authority"            => changed(":authority", "user@localhost"),
       "an empty :path"                    => changed(":path", ""),
+      "a :path of another :scheme"        => Raw.request(changed: {":scheme" => "ftp".as(String?), ":path" => "../../x".as(String?)}),
       "a :path that is none"              => changed(":path", "example.com"),
       "a space in :path"                  => changed(":path", "/a b"),
       "a line break in :path"             => changed(":path", "/a\r\nb: c"),
@@ -81,6 +82,7 @@ describe HTTP3::ServerConnection do
       "a content-length with sign"        => Raw.request({"content-length", "+3"}),
       "an empty content-length"           => Raw.request({"content-length", ""}),
       "a content-length too large to be"  => Raw.request({"content-length", "99999999999999999999"}),
+      "a content-length that differs"     => Raw.request({"content-length", "0"}, {"content-length", "1"}),
       "content-lengths that differ"       => Raw.request({"content-length", "1"}, {"content-length", "2"}),
       "a content-length without content"  => Raw.request({"content-length", "3"}),
     }.each do |name, content|
@@ -162,6 +164,37 @@ describe HTTP3::ServerConnection do
       end
     end
 
+    it "goes on after a timeout, wherever it was" do
+      patient = handler do |context|
+        body = context.request.body.as(HTTP3::Body)
+        body.read_timeout = 1.millisecond
+        content = IO::Memory.new
+        buffer = Bytes.new(100)
+        timeouts = 0
+        loop do
+          size = body.read(buffer)
+          break if size == 0
+          content.write(buffer[0, size])
+        rescue IO::TimeoutError
+          timeouts += 1
+        end
+        context.response << content << ' ' << body.trailers.try(&.["a"]?) << ' ' << (timeouts > 10)
+      end
+      with_server(patient) do |port|
+        RawClient.open(port) do |client|
+          # Numbers of several bytes, an unknown frame, and trailers.
+          content = Raw.join(Bytes[0x40, 0, 0x40, 2], "ab".to_slice, Bytes[0x40, 0x21, 0x40, 3], "xyz".to_slice, Raw.data("cd"), Raw.headers([{"a", "b"}]))
+          stream = client.send(Raw.post, fin: false)
+          content.each do |byte|
+            stream.write_byte(byte)
+            sleep 3.milliseconds
+          end
+          stream.close_write
+          Raw.read(stream).body.should eq "abcd b true"
+        end
+      end
+    end
+
     it "accepts the longest encodings of numbers" do
       with_server(HELLO) do |port|
         RawClient.open(port) do |client|
@@ -234,7 +267,7 @@ describe HTTP3::ServerConnection do
       expect_connection_error(:settings_error, control: Raw.settings({8 => 2})) { }
       expect_connection_error(:settings_error, control: Raw.settings({0x33 => 2})) { }
       expect_connection_error(:frame_error, control: Raw.frame(4, Bytes[6])) { }
-      expect_connection_error(:excessive_load, control: Raw.frame(4, "\x3f\0" * 100_000)) { }
+      expect_connection_error(:excessive_load, control: Raw.frame(4, "\x3f\0" * 10_000)) { }
     end
 
     it "must not end" do
@@ -315,6 +348,14 @@ describe HTTP3::ServerConnection do
       expect_connection_error(:frame_error, &.control.write(Raw.frame(0xf0700)))
       expect_connection_error(:id_error, &.control.write(Raw.frame(0xf0700, "\x02u=1")))
       expect_connection_error(:excessive_load, &.control.write(Raw.frame(0xf0700, "\0" + "a" * 5000)))
+    end
+
+    it "goes on after a PRIORITY_UPDATE that is not valid UTF-8" do
+      expect_connection_error(:frame_unexpected) do |client|
+        client.control.write(Raw.frame(0xf0700, Bytes[0, 0xff, 0x75]))
+        client.request(Raw.get("/", {"priority", String.new(Bytes[0xff, 0x75])})).body.should eq "hello"
+        client.control.write(Raw.data("x"))
+      end
     end
   end
 

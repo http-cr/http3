@@ -1,6 +1,8 @@
 module HTTP3
   # What a response begins with.
   class ResponseHead
+    include NeverIndexed
+
     getter status : HTTP::Status
     getter headers : HTTP::Headers
 
@@ -20,7 +22,9 @@ module HTTP3
       code = status.to_i? if status && status.bytesize == 3 && status.each_char.all?(&.ascii_number?)
       # There is no way to switch protocols (RFC 9114 section 4.5).
       raise Fields.malformed("Invalid :status: #{status.inspect}") unless code && 100 <= code <= 599 && code != 101
-      new(HTTP::Status.new(code), headers)
+      head = new(HTTP::Status.new(code), headers)
+      head.never_index(Fields.never_indexed(fields))
+      head
     end
 
     # :nodoc:
@@ -30,7 +34,8 @@ module HTTP3
       fields = QPACK::Headers.new
       fields.add(":status", code.to_s)
       # RFC 9110 section 8.6.
-      Fields.append(fields, @headers, except: @status.informational? || @status.no_content? ? "content-length" : nil)
+      except = "content-length" if @status.informational? || @status.no_content?
+      Fields.append(fields, @headers, except: except, never_indexed: never_indexed)
       fields
     end
 

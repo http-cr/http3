@@ -2,6 +2,9 @@ module HTTP3
   # :nodoc:
   #
   # Reads the frames of a stream as they arrive, without reading ahead.
+  #
+  # Every method can be called again after it raised `IO::TimeoutError`, and goes on
+  # where it was.
   class FrameReader
     # What of the payload of the current frame was not read yet.
     getter remaining = 0_u64
@@ -15,6 +18,13 @@ module HTTP3
     # If set, waiting goes on after `#timeout` while this returns true.
     property patience : (-> Bool)?
 
+    # The number that is being read, and how many of its bytes are missing.
+    @number = 0_u64
+    @number_left = 0
+    # The payload that is being read, and how many of its bytes are there.
+    @payload : Bytes?
+    @payload_size = 0
+
     def initialize(@stream : QUIC::Stream)
     end
 
@@ -22,20 +32,28 @@ module HTTP3
     # stream.
     def type? : UInt64?
       raise "BUG: unread payload" if @remaining > 0
-      return unless first = wait { @stream.read_byte }
-      size = 1 << (first >> 6)
-      value = (first & 0x3f).to_u64
-      return value if size == 1
-      buffer = uninitialized UInt8[7]
-      rest = buffer.to_slice[0, size - 1]
-      fill(rest)
-      rest.each { |byte| value = value << 8 | byte }
-      value
+      number?
     end
 
     # Reads the length that follows a type, and returns it.
     def length : UInt64
-      @remaining = type? || raise truncated
+      @remaining = number? || raise truncated
+    end
+
+    private def number? : UInt64?
+      if @number_left == 0
+        return unless first = wait { @stream.read_byte }
+        @number = (first & 0x3f).to_u64
+        @number_left = (1 << (first >> 6)) - 1
+      end
+      buffer = uninitialized UInt8[7]
+      while @number_left > 0
+        size = wait { @stream.read(buffer.to_slice[0, @number_left]) }
+        raise truncated if size == 0
+        buffer.to_slice[0, size].each { |byte| @number = @number << 8 | byte }
+        @number_left -= size
+      end
+      @number
     end
 
     # Reads part of the payload. Returns 0 only at its end.
@@ -57,13 +75,18 @@ module HTTP3
       data[0, Math.min(@remaining, data.size.to_u64)]
     end
 
-    # Reads the rest of the payload, which has to have at most *limit* bytes.
+    # Reads the whole payload, which has to have at most *limit* bytes.
     def payload(limit : Int) : Bytes
-      raise ConnectionError.new(ErrorCode::ExcessiveLoad, "Frame of #{@remaining} bytes") if @remaining > limit
-      buffer = Bytes.new(@remaining)
-      fill(buffer)
-      @remaining = 0
-      buffer
+      unless payload = @payload
+        raise ConnectionError.new(ErrorCode::ExcessiveLoad, "Frame of #{@remaining} bytes") if @remaining > limit
+        payload = @payload = Bytes.new(@remaining)
+        @payload_size = 0
+      end
+      while @payload_size < payload.size
+        @payload_size += read(payload + @payload_size)
+      end
+      @payload = nil
+      payload
     end
 
     # Skips the rest of the payload.
@@ -76,19 +99,11 @@ module HTTP3
 
     # Whether it is known already that the stream has ended.
     def ended? : Bool
-      return false if @remaining > 0
+      return false if @remaining > 0 || @number_left > 0
       @stream.read_timeout = Time::Span::ZERO
       @stream.peek.empty?
     rescue IO::TimeoutError
       false
-    end
-
-    private def fill(slice : Bytes) : Nil
-      until slice.empty?
-        size = wait { @stream.read(slice) }
-        raise truncated if size == 0
-        slice += size
-      end
     end
 
     private def wait(&)

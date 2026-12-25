@@ -34,6 +34,9 @@ module HTTP3
   # * If a handler raises after part of the response was sent, the stream is reset, so
   #   that the client does not take the response for complete.
   class Server
+    # How long `#close` waits for connections that are being made.
+    private HANDSHAKE_GRACE = 3.seconds
+
     getter config : Config
 
     @quic : QUIC::Server
@@ -42,7 +45,9 @@ module HTTP3
     @settings : Settings
     @connections = Set(ServerConnection).new
     @mutex = Sync::Mutex.new
-    @closing = false
+    # Until when requests in progress have to be complete, once the server is closed.
+    @deadline : Time::Instant?
+    @closed = Channel(Nil).new
 
     # *context* has the certificate. It is changed for HTTP/3, so do not use it for
     # anything else, like HTTPS over TCP.
@@ -110,7 +115,7 @@ module HTTP3
 
     # Whether `#close` was called.
     def closed? : Bool
-      @mutex.synchronize { @closing }
+      @mutex.synchronize { !@deadline.nil? }
     end
 
     # The connections that are not over.
@@ -122,17 +127,37 @@ module HTTP3
     # them elsewhere. Requests in progress have until *timeout*, by default
     # `Config#drain_timeout`, to complete. Returns when they have, and the sockets are
     # closed; so do not call it in a handler.
+    #
+    # If another fiber is closing the server already, waits for that, but not longer
+    # than *timeout*, after which requests are cut off.
     def close(timeout : Time::Span = config.drain_timeout) : Nil
-      connections = @mutex.synchronize do
-        return if @closing
-        @closing = true
-        @connections.to_a
+      deadline = Time.instant + timeout
+      first = @mutex.synchronize { @deadline.nil?.tap { @deadline ||= deadline } }
+      return hurry(timeout) unless first
+      begin
+        @quic.stop_accepting
+        WaitGroup.wait do |group|
+          connections.each { |connection| group.spawn { connection.shutdown(timeout) } }
+        end
+        # What was not a connection yet. Those clients have to be told too that their
+        # requests were not processed.
+        @quic.drain((deadline - Time.instant).clamp(Time::Span::ZERO, HANDSHAKE_GRACE))
+      ensure
+        close_sockets
+        @closed.close
       end
-      @quic.stop_accepting
-      WaitGroup.wait do |group|
-        connections.each { |connection| group.spawn { connection.shutdown(timeout) } }
+    end
+
+    # Helps another fiber that is closing the server.
+    private def hurry(timeout) : Nil
+      select
+      when @closed.receive?
+      when timeout(timeout)
+        close_sockets
       end
-    ensure
+    end
+
+    private def close_sockets : Nil
       @quic.close(ErrorCode::NoError.value)
     end
 
@@ -163,12 +188,12 @@ module HTTP3
 
     private def handle(session) : Nil
       connection = ServerConnection.new(session, @config, @settings, @processor)
-      accepted = @mutex.synchronize do
-        @connections << connection unless @closing
-        !@closing
+      deadline = @mutex.synchronize do
+        @connections << connection
+        @deadline
       end
-      return connection.close unless accepted
       begin
+        spawn(name: "HTTP3 shutdown") { connection.shutdown(Math.max(deadline - Time.instant, Time::Span::ZERO)) } if deadline
         connection.run(@extensions)
       ensure
         @mutex.synchronize { @connections.delete(connection) }

@@ -14,8 +14,13 @@ module HTTP3
       def accept? : IO?
         begin
           @server.listen
-        rescue error : QUIC::Error
-          raise error unless @server.closed?
+        rescue error
+          # `HTTP::Server` would call this again and again, and never let anybody else
+          # run.
+          unless @server.closed?
+            Log.error(exception: error) { "The HTTP/3 server cannot run" }
+            return
+          end
         end
         @closed.receive?
         nil

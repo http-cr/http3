@@ -318,8 +318,104 @@ describe HTTP3::Server do
       context.response.content_length = 10
       context.response.print context.request.path == "/less" ? "less" : "more than ten"
     }) do |client|
+      # Nothing was sent yet.
+      client.get("/less").status_code.should eq 500
+      client.get("/more").status_code.should eq 500
+    end
+    with_client(handler { |context|
+      context.response.content_length = 10
+      context.response.print "less"
+      context.response.flush
+      context.response.print " and more" if context.request.path == "/more"
+    }) do |client|
       expect_raises(QUIC::StreamReset) { client.get("/less") }
       expect_raises(QUIC::StreamReset) { client.get("/more") }
+    end
+  end
+
+  it "does not blame the client for errors of what a handler uses" do
+    errors = {
+      "/upstream" => QUIC::StreamReset.new(0x10c),
+      "/upload"   => HTTP3::StreamError.new(HTTP3::ErrorCode::MessageError, "malformed"),
+      "/large"    => HTTP3::BodyTooLargeError.new(10),
+      "/database" => IO::TimeoutError.new("database"),
+    }
+    with_client(handler { |context|
+      # Even if it has read the request.
+      context.request.body.try(&.skip_to_end)
+      raise errors[context.request.path]
+    }) do |client|
+      errors.each_key do |path|
+        Log.capture("http3") do |logs|
+          client.post(path, body: "x").status_code.should eq 500
+          logs.check(:error, /Unhandled exception/)
+        end
+      end
+    end
+  end
+
+  it "answers with the status for errors of the body, also if a handler wraps them" do
+    config = HTTP3::Config.new
+    config.max_request_body_size = 5
+    with_client(handler { |context|
+      begin
+        context.request.body.try(&.skip_to_end)
+      rescue error
+        raise Exception.new("Cannot parse", cause: error)
+      end
+    }, config) do |client|
+      client.post("/", body: ProducerIO.new { Bytes.new(10) }).status_code.should eq 413
+    end
+  end
+
+  it "does not hold on to compressed headers of requests that were cancelled" do
+    gate = Channel(Nil).new(1)
+    with_client(handler { |context|
+      gate.receive if context.request.path == "/cancelled"
+      context.response.headers["X-Region"] = "europe-west-1"
+    }) do |client, server|
+      3.times { client.get("/") }
+      encoder = server.connections[0].@encoder
+      eventually { encoder.outstanding_section_count == 0 }
+      5.times do
+        request = client.connection.open_request(LIMIT).should_not be_nil
+        head = HTTP3::RequestHead.new("GET", authority: "localhost", path: "/cancelled", scheme: "https")
+        request.write_head(head.to_fields)
+        request.finish
+        eventually { server.connections[0].@requests.has_key?(request.id) }
+        request.cancel(HTTP3::ErrorCode::RequestCancelled)
+        client.connection.close_request(request)
+        client.connection.session.drain(LIMIT)
+        # The server knows.
+        eventually { server.connections[0].@requests[request.id]?.try(&.stream.stop_code) != nil }
+        gate.send(nil)
+        eventually { !server.connections[0].@requests.has_key?(request.id) }
+      end
+      client.get("/")
+      eventually { encoder.outstanding_section_count == 0 }
+    end
+  end
+
+  it "keeps the mark of headers that must not be indexed" do
+    marked = Channel(Set(String)).new(1)
+    with_client(handler { |context|
+      request = context.request.as(HTTP3::Server::Request)
+      marked.send(request.never_indexed)
+      response = context.response.as(HTTP3::Server::Response)
+      response.headers["X-Token"] = "secret"
+      response.headers["X-Other"] = "public"
+      response.never_index("X-Token")
+    }) do |client|
+      request = HTTP3::Client::Request.new("GET", "/", HTTP::Headers{"X-Secret" => "1", "X-Public" => "2"})
+      request.never_index({"X-Secret"})
+      request.never_index?("x-secret").should be_true
+      response = client.exec(request).as(HTTP3::Client::Response)
+      receive(marked).should eq Set{"x-secret"}
+      response.never_indexed.should eq Set{"x-token"}
+      response.headers["x-token"].should eq "secret"
+      # Others know nothing about it.
+      client.get("/")
+      receive(marked).should be_empty
     end
   end
 
@@ -339,7 +435,7 @@ describe HTTP3::Server do
       # The server may not know before.
       client.connection.peer_settings
       client.get("/10").status_code.should eq 200
-      eventually { client.get("/1000").status_code == 500 rescue false }
+      client.get("/1000").status_code.should eq 500
     end
   end
 

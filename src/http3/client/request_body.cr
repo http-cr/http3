@@ -34,6 +34,15 @@ module HTTP3
         @io.is_a?(IO::Memory) && (@size || 0) <= limit
       end
 
+      # Whether reading it may have to wait for something else to happen.
+      def may_block? : Bool
+        case io = @io
+        when IO::Memory then false
+        when File       then !io.info.type.file?
+        else                 true
+        end
+      end
+
       # Prepares to send it again. Returns false if that is not possible.
       def rewind : Bool
         return true unless touched?

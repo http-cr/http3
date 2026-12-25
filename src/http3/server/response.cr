@@ -4,6 +4,8 @@ module HTTP3
     #
     # `#flush` sends the headers, even if there is no body yet.
     class Response < HTTP::Server::Response
+      include NeverIndexed
+
       # Not used, because `Output` sends everything.
       private NOWHERE = IO::Memory.new(Bytes.empty, writable: false)
 
@@ -32,7 +34,7 @@ module HTTP3
       # Tells how to share the connection with other responses, whatever the client
       # wants. A `Priority` header does the same.
       def priority=(priority : Priority) : Priority
-        @message.stream.priority = priority.to_quic
+        @message.chosen_priority = priority
         priority
       end
 
@@ -61,8 +63,9 @@ module HTTP3
         if cookies = @cookies
           cookies.add_response_headers(headers)
         end
-        fields = ResponseHead.new(status, headers).to_fields
-        fields
+        head = ResponseHead.new(status, headers)
+        head.never_index(never_indexed)
+        head.to_fields
       end
 
       # :nodoc:

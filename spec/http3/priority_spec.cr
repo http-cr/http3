@@ -22,6 +22,8 @@ describe HTTP3::Priority do
     parse("u=1.5").should eq({3, false})
     parse("u, a=b, \u{1}, u=4").should eq({4, false})
     parse("U=1, I").should eq({3, false})
+    parse("u=1\n, u=\u{665}").should eq({1, false})
+    parse(String.new(Bytes[0xff, 0x75, 0x2c, 0x69])).should eq({3, true})
   end
 
   it "takes what is missing from the default" do

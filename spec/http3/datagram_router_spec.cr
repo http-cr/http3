@@ -5,12 +5,9 @@ private def datagram(id, content)
 end
 
 private def take(queue)
-  select
-  when data = queue.receive?
-    data.try { |bytes| String.new(bytes) } || :closed
-  else
-    nil
-  end
+  data = queue.shift?(Time::Span::ZERO)
+  data ? String.new(data) : :closed
+rescue IO::TimeoutError
 end
 
 describe HTTP3::DatagramRouter do
@@ -32,6 +29,33 @@ describe HTTP3::DatagramRouter do
     %w(a b c).each { |content| router.route(datagram(0, content)) }
     take(queue).should eq "b"
     take(queue).should eq "c"
+  end
+
+  it "counts what it drops" do
+    router = HTTP3::DatagramRouter.new(2, early: true)
+    queue = router.open(0)
+    5.times { router.route(datagram(0, "")) }
+    queue.dropped.should eq 3
+    router.dropped.should eq 3
+    # Too many at once for a stream to come, and some for one that is over.
+    70.times { router.route(datagram(4, "")) }
+    router.dropped.should eq 3 + 6
+    router.close(0)
+    router.route(datagram(0, ""))
+    router.dropped.should eq 3 + 6 + 1
+    # Those that do not fit into the queue.
+    router.open(4).dropped.should eq 62
+    router.dropped.should eq 3 + 6 + 1 + 62
+  end
+
+  it "keeps some for a stream that later ones have overtaken" do
+    router = HTTP3::DatagramRouter.new(100, early: true)
+    router.open(8)
+    router.route(datagram(4, "late"))
+    take(router.open(4)).should eq "late"
+    router.close(4)
+    router.route(datagram(4, "too late"))
+    router.dropped.should eq 1
   end
 
   it "keeps some for streams to come, if told so" do

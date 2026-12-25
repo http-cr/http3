@@ -53,6 +53,72 @@ describe "HTTP3::Server#close" do
     end
   end
 
+  it "does not disown requests that overtook others, and waits for those that are late" do
+    requested = Channel(String).new
+    release = Channel(Nil).new
+    slow = handler do |context|
+      requested.send(context.request.path)
+      release.receive?
+      context.response << context.request.path
+    end
+    with_server(slow) do |port, server|
+      RawClient.open(port) do |client|
+        ids = goaways(client)
+        late, first, second = Array.new(3) { client.session.open_stream }
+        # The last arrives first.
+        {first => "/first", second => "/second"}.to_a.reverse_each do |stream, path|
+          stream.write(Raw.get(path))
+          stream.close_write
+          receive(requested).should eq path
+        end
+        closing = in_fiber { server.close }
+        eventually { server.connections[0].@goaway_id != nil }
+        release.close
+        Raw.read(first).body.should eq "/first"
+        Raw.read(second).body.should eq "/second"
+        late.write(Raw.get("/late"))
+        late.close_write
+        receive(requested).should eq "/late"
+        Raw.read(late).body.should eq "/late"
+        receive(closing).should be_nil
+        receive(ids).should eq [(1_u64 << 62) - 4, 12]
+      end
+    end
+  end
+
+  it "does not cut off requests when called again, unless that has less time" do
+    requested = Channel(Nil).new
+    release = Channel(Nil).new
+    slow = handler do |context|
+      requested.send(nil)
+      release.receive?
+      context.response << "done"
+    end
+    with_client(slow) do |client, server|
+      response = in_fiber { client.get("/").body }
+      receive(requested)
+      closing = in_fiber { server.close }
+      eventually { server.closed? }
+      again = in_fiber { server.close }
+      # It would have closed the sockets by now.
+      sleep 50.milliseconds
+      release.send(nil)
+      receive(response).should eq "done"
+      receive(closing).should be_nil
+      receive(again).should be_nil
+    end
+    with_client(slow) do |client, server|
+      response = in_fiber { client.get("/").body }
+      receive(requested)
+      closing = in_fiber { server.close }
+      eventually { server.closed? }
+      server.close(10.milliseconds)
+      receive(response).should be_a IO::Error
+      receive(closing).should be_nil
+      release.close
+    end
+  end
+
   it "says that no request was processed if there was none" do
     with_server(handler { }) do |port, server|
       RawClient.open(port) do |client|
@@ -104,6 +170,41 @@ describe "HTTP3::Server#close" do
       client.get("/").body.should eq "new"
       client.close
       replacement.close
+    end
+  end
+
+  {"waits for handshakes" => LIMIT, "lets clients go on that are about to connect" => Time::Span::ZERO}.each do |name, timeout|
+    it name do
+      processed = Atomic(Int32).new(0)
+      count = handler do |context|
+        processed.add(1)
+        context.response.print "done"
+      end
+      with_server(count) do |port, server|
+        Network.open(port) do |network|
+          held = Channel(Nil).new
+          packets = 0
+          # All but the first packet of the client is lost for a while, so the handshake
+          # does not end.
+          network.drop = ->(from_client : Bool, _data : Bytes) do
+            from_client && (packets += 1) > 1 && !held.closed?
+          end
+          client = new_client(network.port)
+          response = in_fiber { client.post("/", body: "x").body }
+          eventually { packets > 1 }
+          replacement = HTTP3::Server.new(Fixtures.server_context, count)
+          network.server_port = replacement.bind("127.0.0.1", 0).port
+          spawn { replacement.listen }
+          closing = in_fiber { server.close(timeout) }
+          eventually { server.closed? }
+          held.close
+          receive(response).should eq "done"
+          receive(closing).should be_nil
+          processed.get.should eq 1
+          client.close
+          replacement.close
+        end
+      end
     end
   end
 

@@ -27,6 +27,36 @@ private class Picky < HTTP3::Extension
   end
 end
 
+# Fails with *error*, or with what reading the stream raises.
+private class Failing < HTTP3::Extension
+  property error : Exception?
+
+  def frame_types : Enumerable(UInt64)
+    {Toy::FRAME_TYPE}
+  end
+
+  def attach(connection : HTTP3::Connection) : HTTP3::Extension::Handler
+    Handler.new(self)
+  end
+
+  class Handler < HTTP3::Extension::Handler
+    def initialize(@owner : Failing)
+    end
+
+    def accept_stream(type : UInt64, stream : QUIC::Stream) : Nil
+      @owner.error.try { |error| raise error }
+      stream.read_byte
+    end
+  end
+end
+
+# Has a code of its own for frames in the wrong place.
+private class Strict < Picky
+  def misplaced_frame_error : HTTP3::ErrorCode | UInt64
+    0x5678_u64
+  end
+end
+
 # Holds every stream until *release* is closed.
 private class Busy < HTTP3::Extension
   getter started = Atomic(Int32).new(0)
@@ -365,8 +395,82 @@ describe HTTP3::Extension do
     with_server(handler(&.request.body.try(&.skip_to_end)), extensions: {Toy.new}) do |port|
       RawClient.open(port) do |client|
         client.send(Raw.join(Raw.post, Raw.frame(Toy::FRAME_TYPE.to_i, "x")))
-        client.close_code.should eq HTTP3::ErrorCode::FrameError.value
+        client.close_code.should eq HTTP3::ErrorCode::FrameUnexpected.value
       end
+      # Unless the extension has other ideas.
+      with_server(handler(&.request.body.try(&.skip_to_end)), extensions: {Strict.new}) do |other_port|
+        RawClient.open(other_port) do |client|
+          client.send(Raw.join(Raw.post, Raw.frame(Toy::FRAME_TYPE.to_i, "x")))
+          client.close_code.should eq 0x5678
+        end
+      end
+    end
+  end
+
+  it "decides itself what tells that a server supports it, if it wants to" do
+    # The server does not announce the setting of RFC 8441.
+    toy = Toy.new
+    with_raw_server(->(session : QUIC::Session) {
+      while stream = session.accept_stream
+        next unless stream.bidirectional?
+        stream.write(Raw.headers([{":status", "200"}]))
+      end
+    }, extensions: {toy}) do |client|
+      expect_raises(HTTP3::Error, "does not support") { connect(client) }
+      tunnel = client.connection.connect("toy", authority: "localhost", path: "/", check_settings: false)
+      tunnel.wait_accepted.status.should eq HTTP::Status::OK
+      tunnel.close
+    end
+  end
+
+  it "counts datagrams that are dropped" do
+    config = HTTP3::Config.new
+    config.datagram_queue = 2
+    toy = Toy.new(respond: ->(request : HTTP3::ConnectRequest, echo : Toy) do
+      tunnel = request.accept
+      echo.tunnels.send(tunnel)
+      tunnel.wait_closed
+    end)
+    with_toys(toy, config: config) do |client, server|
+      tunnel = connect(client)
+      other = receive(toy.tunnels)
+      5.times { tunnel.send_datagram("x".to_slice) }
+      eventually { other.dropped_datagrams == 3 }
+      server.connections[0].dropped_datagrams.should eq 3
+      tunnel.dropped_datagrams.should eq 0
+      tunnel.close
+    end
+  end
+
+  it "logs errors that have nothing to do with its stream" do
+    failing = Failing.new
+    with_server(NOTHING, extensions: {failing}) do |port|
+      RawClient.open(port) do |client|
+        Log.capture("http3", :debug) do |logs|
+          failing.error = QUIC::StreamReset.new(5)
+          stream = client.send(Raw.varint(Toy::FRAME_TYPE), fin: false)
+          Raw.reset_code(stream).should eq HTTP3::ErrorCode::InternalError.value
+          logs.check(:error, /Unhandled exception in Failing/)
+          # This one is about the stream.
+          failing.error = nil
+          stream = client.send(Raw.varint(Toy::FRAME_TYPE), fin: false)
+          client.session.drain(LIMIT)
+          stream.reset(5)
+          stream.read_timeout = LIMIT
+          expect_raises(QUIC::StreamReset) { stream.read_byte }
+          logs.check(:debug, /gives up on a stream/)
+        end
+      end
+    end
+  end
+
+  it "releases a tunnel once, however many fibers close it" do
+    with_toys do |client|
+      tunnel = connect(client)
+      tunnel.wait_accepted
+      WaitGroup.wait { |group| 10.times { group.spawn { tunnel.close } } }
+      tunnel.closed?.should be_true
+      client.connection.@active.should eq 0
     end
   end
 end

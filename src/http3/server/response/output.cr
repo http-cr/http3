@@ -23,6 +23,14 @@ module HTTP3
           super(io)
         end
 
+        # Forgets a response of which nothing was sent.
+        def reset : Nil
+          super
+          @content_length = nil
+          @sent = 0_i64
+          @bodiless = false
+        end
+
         private def unbuffered_write(slice : Bytes) : Nil
           return if slice.empty?
           attempt { send(slice) }
@@ -37,6 +45,7 @@ module HTTP3
           return if closed?
           begin
             announce_length
+            check_length
             flush
             attempt { finish }
             unbuffered_close
@@ -54,9 +63,22 @@ module HTTP3
           response.content_length = @out_count unless status.not_modified? || status.no_content? || status.informational?
         end
 
+        # If everything fit into the buffer, it is not too late for another response.
+        private def check_length : Nil
+          return if response.headers_sent? || @head_only
+          status = response.status
+          return if status.not_modified? || status.no_content?
+          expected = response.content_length
+          raise wrong_length(expected, @out_count) if expected && expected != @out_count
+        end
+
+        private def wrong_length(expected, size) : HTTP3::Error
+          HTTP3::Error.new("Content-Length is #{expected}, but the body has #{size} bytes")
+        end
+
         private def finish : Nil
           if (expected = @content_length) && @sent != expected && !@bodiless
-            raise HTTP3::Error.new("Content-Length is #{expected}, but the body has #{@sent} bytes")
+            raise wrong_length(expected, @sent)
           end
           unless response.trailers.empty? || @bodiless
             fields = QPACK::Headers.new
@@ -70,9 +92,9 @@ module HTTP3
         private def send(slice) : Nil
           first = !response.headers_sent?
           fields = begin_response if first
-          @sent += slice.size
-          if (expected = @content_length) && @sent > expected && !@bodiless
-            raise HTTP3::Error.new("Content-Length is #{expected}, but the body has #{@sent} bytes or more")
+          size = @sent + slice.size
+          if (expected = @content_length) && size > expected && !@bodiless
+            raise HTTP3::Error.new("Content-Length is #{expected}, but the body has #{size} bytes or more")
           end
           slice = Bytes.empty if @bodiless
           if fields
@@ -81,6 +103,7 @@ module HTTP3
           else
             @message.write(slice)
           end
+          @sent = size
         end
 
         private def begin_response : QPACK::Headers
@@ -88,7 +111,7 @@ module HTTP3
           @content_length = response.content_length
           @bodiless = @head_only || response.status.no_content? || response.status.not_modified?
           if priority = response.headers["Priority"]?
-            @message.stream.priority = Priority.parse(priority, default: @message.client_priority).to_quic
+            @message.chosen_priority = Priority.parse(priority, default: @message.client_priority)
           end
           fields
         end

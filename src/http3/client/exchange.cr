@@ -6,15 +6,30 @@ module HTTP3
     class Exchange
       # How many informational responses to skip.
       private MAX_INTERIM = 32
+      # How long to wait for the source of a body that nobody wants any more.
+      private UPLOAD_GRACE = 1.second
+      # The size of bodies that a stream can always take at once.
+      private SMALL_BODY = QUIC::Session::GUARANTEED_SEND_BUFFER // 2
 
       @message : MessageStream?
       @response : Response?
       @body_io : Body?
       # Nil unless a fiber sends the body.
       @upload : Channel(Nil)?
+      @upload_state = Atomic(UploadState).new(UploadState::Sending)
       # Why the body could not be sent, if that is not the server's fault.
       @upload_error : Exception?
       @closed = false
+
+      # Where the fiber that sends the body is.
+      private enum UploadState
+        # Busy with the stream, which `MessageStream#reset` ends.
+        Sending
+        # Waits for its source, for however long.
+        Reading
+        # Does not have to go on.
+        Cancelled
+      end
 
       def initialize(@connection : ClientConnection, @request : HTTP::Request, @body : RequestBody, @decompress : Bool,
                      @read_timeout : Time::Span?, @write_timeout : Time::Span?)
@@ -30,9 +45,7 @@ module HTTP3
         message = @message = @connection.open_request(@write_timeout) || raise Error.new("The connection is going away")
         message.stream.write_timeout = @write_timeout
         message.reader.timeout = @read_timeout
-        if priority = head.headers["Priority"]?
-          message.stream.priority = Priority.parse(priority).to_quic
-        end
+        message.header_priority = Priority.parse(head.headers["Priority"])
         send(message, head)
         receive_response(message)
       rescue error : IO::Error
@@ -43,8 +56,13 @@ module HTTP3
         raise ArgumentError.new("Use HTTP3::ClientConnection#connect for CONNECT") if @request.method == "CONNECT"
         headers = @request.headers.dup
         @request.@cookies.try(&.add_request_headers(headers))
-        authority = headers["Host"]
-        RequestHead.new(@request.method, authority: authority, path: @request.resource, scheme: "https", headers: headers)
+        # Otherwise servers would send the responses one after the other (RFC 9218).
+        headers["Priority"] ||= Priority::SHARED.to_s
+        head = RequestHead.new(@request.method, authority: headers["Host"], path: @request.resource, scheme: "https", headers: headers)
+        if (request = @request).is_a?(NeverIndexed)
+          head.never_index(request.never_indexed)
+        end
+        head
       end
 
       private def send(message, head) : Nil
@@ -52,8 +70,8 @@ module HTTP3
         if @body.io.nil?
           message.write_head(fields)
           message.finish
-        elsif @body.small?(@connection.config.quic.send_buffer_size // 2)
-          # Never waits, because the buffer of the stream is empty.
+        elsif @body.small?(SMALL_BODY)
+          # Does not wait, because the buffer of the stream is empty.
           io = @body.io.as(IO::Memory)
           @body.touched = true
           content = io.to_slice + io.pos
@@ -64,6 +82,8 @@ module HTTP3
           message.write_head(fields)
           start_upload(message)
         end
+      rescue QUIC::StopSending
+        # The response, or its absence, tells why.
       end
 
       private def start_upload(message) : Nil
@@ -78,25 +98,18 @@ module HTTP3
       end
 
       private def upload(message) : Nil
-        io = @body.io.as(IO)
         buffer = Bytes.new(IO::DEFAULT_BUFFER_SIZE)
         sent = 0_i64
-        loop do
-          @body.touched = true
-          size = io.read(buffer)
-          break if size == 0
+        expected = @body.size
+        while size = read_body(buffer)
           sent += size
-          begin
-            message.write(buffer[0, size])
-          rescue error : IO::TimeoutError
-            raise error
-          rescue IO::Error
-            # The response, or its absence, tells why.
-            return
-          end
+          # The server would reject more than announced.
+          break if size == 0 || (expected && sent > expected)
+          return unless write_body(message, buffer[0, size])
         end
-        if (expected = @body.size) && sent != expected
-          raise ArgumentError.new("Content-Length is #{expected}, but the body has #{sent} bytes")
+        return unless size
+        if expected && sent != expected
+          raise ArgumentError.new("Content-Length is #{expected}, but the body has #{"at least " if sent > expected}#{sent} bytes")
         end
         message.finish
       rescue error
@@ -104,6 +117,44 @@ module HTTP3
         @upload_error = error
         # Wakes up the other fiber.
         message.cancel(ErrorCode::RequestCancelled)
+      end
+
+      # Returns nil if the upload was cancelled.
+      private def read_body(buffer) : Int32?
+        @body.touched = true
+        return unless change_upload(:sending, to: :reading)
+        size = @body.io.as(IO).read(buffer)
+        size if change_upload(:reading, to: :sending)
+      end
+
+      # Returns false if the server does not want more. The response, or its absence,
+      # tells why.
+      private def write_body(message, content) : Bool
+        message.write(content)
+        true
+      rescue error : IO::TimeoutError
+        raise error
+      rescue IO::Error
+        false
+      end
+
+      # Returns false if the upload was cancelled.
+      private def change_upload(from : UploadState, to : UploadState) : Bool
+        @upload_state.compare_and_set(from, to)[1]
+      end
+
+      # Ends the fiber that sends the body, and waits for it, so that others can use the
+      # body. If it is waiting for data to send, this could take forever, so it is left
+      # alone after a while: it ends when there is some, or the source is closed.
+      private def cancel_upload(message, upload) : Nil
+        state = @upload_state.swap(UploadState::Cancelled)
+        message.reset(ErrorCode::RequestCancelled)
+        return upload.receive? unless state.reading? && @body.may_block?
+        select
+        when upload.receive?
+        when timeout(UPLOAD_GRACE)
+          Log.debug { "The body of a request is still being read" }
+        end
       end
 
       # What the fiber that sends the body failed with, if it did.
@@ -134,15 +185,18 @@ module HTTP3
       end
 
       private def build_response(message, head) : Response
-        headers = head.headers
         bodiless = @request.method == "HEAD" || !HTTP::Client::Response.mandatory_body?(head.status)
         message.begin_content(bodiless ? 0_u64 : head.content_length)
         body = @body_io = Body.new(message)
-        return Response.new(message, head.status, headers, nil) if bodiless
+        return Response.new(message, head, nil) if bodiless
+        headers = head.headers
         io = decompressed(body, headers)
+        if limit = @connection.config.max_response_body_size
+          io = LimitedBody.new(io, limit)
+        end
         charset = headers["Content-Type"]?.try { |type| MIME::MediaType.parse?(type) }.try(&.["charset"]?)
         io.set_encoding(charset, invalid: :skip) if charset && charset.compare("utf-8", case_insensitive: true) != 0
-        Response.new(message, head.status, headers, io)
+        Response.new(message, head, io)
       end
 
       private def decompressed(body, headers) : IO
@@ -171,10 +225,14 @@ module HTTP3
         # Nothing was sent.
         return true unless message = @message
         return true if @connection.unprocessed?(message.id)
-        code = ErrorCode::RequestRejected.value
+        return true if rejected?(error)
+        error.is_a?(QUIC::ConnectionError) && @request.replayable? && !error.reason.kind.local?
+      end
+
+      # Whether *error* is that the server did not want to look at the request.
+      def rejected?(error : IO::Error) : Bool
         case error
-        when QUIC::StreamReset, QUIC::StopSending then error.code == code
-        when QUIC::ConnectionError                then @request.replayable? && error.reason.kind != QUIC::CloseReason::Kind::Local
+        when QUIC::StreamReset, QUIC::StopSending then error.code == ErrorCode::RequestRejected.value
         else                                           false
         end
       end
@@ -185,9 +243,7 @@ module HTTP3
         @closed = true
         return unless message = @message
         if (upload = @upload) && !upload.closed?
-          message.reset(ErrorCode::RequestCancelled)
-          # Others may use the body from now on.
-          upload.receive?
+          cancel_upload(message, upload)
         end
         message.cancel(ErrorCode::RequestCancelled) unless message.ended?
         @connection.close_request(message)

@@ -34,14 +34,22 @@ module HTTP3
 
     # How many bytes the body of a request may have before reading it raises
     # `BodyTooLargeError`. Requests that announce more get status 413. Nil, the
-    # default, means that there is no limit; bodies are not held in memory.
+    # default, means that there is no limit; bodies are not held in memory, unless the
+    # handler does so.
     setting max_request_body_size, Int64?, nil, value.nil? || !value.negative?
+
+    # For clients: how many bytes the body of a response may have, after decompression,
+    # before reading it raises `BodyTooLargeError`. Nil, the default, means that there
+    # is no limit. Set one if a server that you do not trust could exhaust the memory,
+    # because methods without a block return the whole body as a `String`.
+    setting max_response_body_size, Int64?, nil, value.nil? || !value.negative?
 
     # How many requests of a connection a server handles at a time. As many can
     # wait; more are rejected, in a way that clients can try again.
     setting max_concurrent_requests, Int32, 128, value.positive?
 
-    # How long the headers of a request may take to arrive.
+    # How long the headers of a request may take to arrive. A peer that does not read
+    # the streams that others depend on for so long is disconnected.
     setting header_timeout, Time::Span, 10.seconds, value.positive?
 
     # How long a handler waits for data of the request body, before it gets an

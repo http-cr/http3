@@ -10,6 +10,8 @@ module HTTP3
     # end
     # ```
     class Request < HTTP::Request
+      include NeverIndexed
+
       # What the request began with.
       getter head : RequestHead
       # The ID of the stream.
@@ -22,6 +24,7 @@ module HTTP3
       def initialize(@head, @message : MessageStream, body : IO?)
         @connection = @message.connection.as(ServerConnection)
         @stream_id = @message.id
+        @never_indexed = @head.never_indexed
         super(@head.method, @head.path || @head.authority, @head.headers, body, internal: nil)
       end
 
@@ -30,7 +33,8 @@ module HTTP3
         "HTTP/3"
       end
 
-      # How urgent the response is to the client.
+      # How urgent the response is to the client. If it did not say, responses take
+      # turns (`Priority#incremental?`).
       def priority : Priority
         @message.client_priority
       end

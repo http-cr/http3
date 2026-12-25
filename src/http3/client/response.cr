@@ -9,9 +9,12 @@ module HTTP3
     # client.close
     # ```
     class Response < HTTP::Client::Response
+      include NeverIndexed
+
       # :nodoc:
-      def initialize(@message : MessageStream, status : HTTP::Status, headers : HTTP::Headers, body_io : IO?)
-        super(status, nil, headers, nil, "HTTP/3", body_io)
+      def initialize(@message : MessageStream, head : ResponseHead, body_io : IO?)
+        @never_indexed = head.never_indexed
+        super(head.status, nil, head.headers, nil, "HTTP/3", body_io)
       end
 
       # The headers after the body. Nil if there were none, or as long as the body

@@ -63,15 +63,24 @@ module HTTP3
       size
     end
 
+    # The names of fields that must not be put into any table.
+    def self.never_indexed(fields : QPACK::Headers) : Array(String)
+      names = [] of String
+      fields.each_field { |field| names << field.name if field.never_index? }
+      names
+    end
+
     # Adds *headers*, except those that only make sense for HTTP/1.1, and *except*.
     # Raises `ArgumentError` if there are others that cannot be sent.
-    def self.append(fields : QPACK::Headers, headers : HTTP::Headers, except : String? = nil) : Nil
+    def self.append(fields : QPACK::Headers, headers : HTTP::Headers, *, except : String? = nil,
+                    never_indexed : Set(String) = Set(String).new) : Nil
       headers.each do |name, values|
         name = name.downcase
         next if name.in?(CONNECTION_SPECIFIC) || name == except
         next if name == "te" && values != ["trailers"]
         raise ArgumentError.new("Invalid header name: #{name.inspect}") unless headers.valid_name?(name)
-        values.each { |value| fields.add(name, value.strip(" \t")) }
+        never_index = never_indexed.includes?(name)
+        values.each { |value| fields.add(name, value.strip(" \t"), never_index: never_index) }
       end
     end
 

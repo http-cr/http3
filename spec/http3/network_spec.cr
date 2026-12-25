@@ -28,6 +28,38 @@ describe "HTTP/3 on a bad network" do
     end
   end
 
+  it "lets small responses pass large ones" do
+    finished = Atomic(Bool).new(false)
+    endless = handler do |context|
+      next context.response << "small" unless context.request.path == "/endless"
+      until finished.get
+        context.response.write(Bytes.new(32_768))
+      end
+    end
+    with_server(endless) do |port|
+      Network.open(port, seed: 7) do |network|
+        # So that there is always something waiting to be sent.
+        network.loss = 0.03
+        client = new_client(network.port)
+        received = Atomic(Int64).new(0)
+        large = in_fiber do
+          client.get("/endless") do |response|
+            buffer = Bytes.new(65_536)
+            while (size = response.body_io.read(buffer)) > 0
+              received.add(size)
+            end
+          end
+          true
+        end
+        eventually { received.get > 2_000_000 }
+        5.times { client.get("/").body.should eq "small" }
+        finished.set(true)
+        receive(large).should eq true
+        client.close
+      end
+    end
+  end
+
   it "goes on when the address of the client changes" do
     with_server(ECHO) do |port|
       Network.open(port) do |network|

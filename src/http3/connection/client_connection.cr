@@ -42,7 +42,9 @@ module HTTP3
     # Close the tunnel in any case.
     #
     # Waits for the settings of the server. Raises `Error` if it does not support
-    # this, or no new requests.
+    # this, or no new requests. Some protocols have their own way to tell that a server
+    # supports them, for example early drafts of WebTransport. With *check_settings*
+    # false, look at `#peer_settings` for that, and nothing is checked here.
     #
     # ```
     # client = HTTP3::Client.new("localhost", 4433)
@@ -53,8 +55,8 @@ module HTTP3
     # client.close
     # ```
     def connect(protocol : String, *, authority : String, path : String, scheme : String = "https",
-                headers : HTTP::Headers = HTTP::Headers.new) : Tunnel
-      raise Error.new("The server does not support extended CONNECT") unless peer_settings.connect_protocol?
+                headers : HTTP::Headers = HTTP::Headers.new, check_settings : Bool = true) : Tunnel
+      raise Error.new("The server does not support extended CONNECT") if check_settings && !peer_settings.connect_protocol?
       head = RequestHead.new("CONNECT", authority: authority, path: path, scheme: scheme, protocol: protocol, headers: headers)
       message = open_request(@config.header_timeout) || raise Error.new("The connection is going away")
       begin
@@ -112,10 +114,18 @@ module HTTP3
       finish_leaving
     end
 
-    # Closes the connection after the last request, if the server wants that.
+    # Uses the connection for no more requests, and closes it after the last.
+    #
+    # :nodoc:
+    def retire : Nil
+      @mutex.synchronize { @ending = true }
+      close_drained
+    end
+
+    # Closes the connection after the last request, if there will be no more.
     private def finish_leaving : Nil
       leave
-      close_drained if @mutex.synchronize { @goaway_id }
+      close_drained if @mutex.synchronize { @ending }
     end
 
     private def close_drained : Nil
@@ -128,6 +138,9 @@ module HTTP3
     #
     # :nodoc:
     def unprocessed?(id : UInt64) : Bool
+      # If the connection is over, GOAWAY may have arrived just before, and not have been
+      # read yet.
+      @control_ended.receive? if closed?
       @mutex.synchronize { refused?(id) }
     end
 

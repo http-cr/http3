@@ -19,15 +19,25 @@ module HTTP3
       raise ArgumentError.new("Urgency out of range: #{@urgency}") unless 0 <= @urgency <= 7
     end
 
+    # That of requests which say nothing about it, unlike RFC 9218: they share the
+    # connection. Otherwise the first large response would hold up all others.
+    #
+    # :nodoc:
+    SHARED = new(incremental: true)
+
     # Parses the value of a `Priority` header. What is missing, or not
     # understood, is taken from *default*.
     def self.parse(value : String, default : Priority = Priority.new) : Priority
       urgency, incremental = default.urgency, default.incremental?
       value.split(',') do |member|
-        case member.partition(';')[0].strip
-        when /\Au=([0-7])\z/ then urgency = $1.to_i
-        when "i", "i=?1"     then incremental = true
-        when "i=?0"          then incremental = false
+        # Not necessarily valid UTF-8.
+        case bytes = member.partition(';')[0].strip.to_slice
+        when "i".to_slice, "i=?1".to_slice then incremental = true
+        when "i=?0".to_slice               then incremental = false
+        else
+          if bytes.size == 3 && bytes[0, 2] == "u=".to_slice && 0x30 <= bytes[2] <= 0x37
+            urgency = (bytes[2] - 0x30).to_i
+          end
         end
       end
       new(urgency, incremental: incremental)

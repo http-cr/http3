@@ -8,8 +8,8 @@ module HTTP3
     # How many priorities to keep for requests that have not arrived.
     private MAX_EARLY_PRIORITIES = 128
 
-    # The first request that is not handled.
-    @next_id = 0_u64
+    # The requests that have arrived.
+    @streams = StreamLog.new
     # The first request that will not be handled, as the client was told.
     @goaway_id : UInt64?
     @requests = {} of UInt64 => MessageStream
@@ -29,7 +29,7 @@ module HTTP3
       accepted = @mutex.synchronize do
         next false if (goaway_id = @goaway_id) && id >= goaway_id
         @active += 1
-        @next_id = id + 4
+        @streams.add(id)
         true
       end
       return refuse(stream) unless accepted
@@ -140,10 +140,9 @@ module HTTP3
 
     private def prioritize(message, head) : Nil
       @mutex.synchronize do
-        message.header_priority = head.headers["priority"]?.try { |value| Priority.parse(value) } || Priority.new
+        message.header_priority = head.headers["priority"]?.try { |value| Priority.parse(value) } || Priority::SHARED
         @early_priorities.delete(message.id).try { |priority| message.updated_priority = priority }
       end
-      message.stream.priority = message.client_priority.to_quic
     end
 
     private def receive_priority_update(type, reader) : Nil
@@ -156,21 +155,24 @@ module HTTP3
       raise ConnectionError.new(ErrorCode::IdError, "PRIORITY_UPDATE for a push that was not promised") if type.priority_update_of_push?
       raise ConnectionError.new(ErrorCode::IdError, "PRIORITY_UPDATE for something that is no request") unless id % 4 == 0
       priority = Priority.parse(io.gets_to_end)
-      message = @mutex.synchronize do
+      @mutex.synchronize do
         if request = @requests[id]?
           request.updated_priority = priority
-          request
-        elsif id >= @next_id || @active > @requests.size
+        elsif @streams.expected?(id) || @active > @requests.size
           # It may have been overtaken by this frame.
           @early_priorities.shift if @early_priorities.size >= MAX_EARLY_PRIORITIES
           @early_priorities[id] = priority
-          nil
         end
       end
-      message.stream.priority = priority.to_quic if message
     end
 
     # Going away.
+
+    # Requests that the client sent, but that are delayed, count too: it will not
+    # repeat them after GOAWAY.
+    private def idle? : Bool
+      super && @streams.complete?
+    end
 
     private def receive_goaway(id) : Nil
       # An ID of a push.
@@ -191,7 +193,7 @@ module HTTP3
         write_control(:goaway, MAX_REQUEST_ID)
         round_trip = @session.stats.try(&.smoothed_rtt) || Time::Span::ZERO
         sleep (round_trip * 1.5).clamp(1.millisecond, 1.second)
-        id = @mutex.synchronize { @goaway_id = @next_id }
+        id = @mutex.synchronize { @goaway_id = @streams.next_id }
         write_control(:goaway, id)
         wait_drained(left(deadline))
       end

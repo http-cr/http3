@@ -59,6 +59,12 @@ module HTTP3
       [] of UInt64
     end
 
+    # What to close the connection with if one of the `#frame_types` appears later in a
+    # stream.
+    def misplaced_frame_error : ErrorCode | UInt64
+      ErrorCode::FrameUnexpected
+    end
+
     # Creates what handles this extension on *connection*. Called before anything
     # of the peer is looked at.
     abstract def attach(connection : Connection) : Handler

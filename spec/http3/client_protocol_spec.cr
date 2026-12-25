@@ -270,6 +270,33 @@ describe HTTP3::ClientConnection do
       end
     end
 
+    it "repeats it although the connection was closed right after GOAWAY" do
+      connections = 0
+      act = ->(session : QUIC::Session) do
+        first = (connections += 1).odd?
+        control = Raw.open(session, 0, Raw.settings)
+        while stream = session.accept_stream
+          next unless stream.bidirectional?
+          if first
+            # Takes a while to read.
+            200.times { control.write(Raw.frame(0x21, "x")) }
+            control.write(Raw.frame(0x7, "\0"))
+            session.close(Code::NoError.value, drain: LIMIT)
+          else
+            stream.write(OK)
+            stream.close_write
+          end
+        end
+      end
+      with_raw_server(act, control: nil) do |client|
+        10.times do
+          client.post("/", body: "abc").body.should eq "hello"
+          client.close
+        end
+        connections.should eq 20
+      end
+    end
+
     it "lets requests below the ID of GOAWAY complete, and then closes the connection" do
       act = ->(session : QUIC::Session) do
         control = Raw.open(session, 0, Raw.settings)
@@ -303,6 +330,30 @@ describe HTTP3::ClientConnection do
       with_raw_server(act) do |client|
         expect_raises(QUIC::Error) { client.post("/", body: "abc") }
         attempts.should eq 3
+      end
+    end
+
+    it "repeats a rejected request elsewhere, as GOAWAY may be late" do
+      connections = 0
+      rejected = 0
+      act = ->(session : QUIC::Session) do
+        old = (connections += 1) == 1
+        while stream = session.accept_stream
+          next unless stream.bidirectional?
+          if old
+            rejected += 1
+            stream.reset(Code::RequestRejected.value)
+            stream.stop_sending(Code::RequestRejected.value)
+          else
+            stream.write(OK)
+            stream.close_write
+          end
+        end
+      end
+      with_raw_server(act) do |client|
+        client.post("/", body: "abc").body.should eq "hello"
+        rejected.should eq 1
+        connections.should eq 2
       end
     end
 
