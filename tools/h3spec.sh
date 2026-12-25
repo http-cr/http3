@@ -7,15 +7,11 @@
 # SERVER is the compiled tools/server.cr. $H3SPEC is the h3spec to use; without it,
 # version 0.1.15 is downloaded. Fails unless all cases, and at least $CASES, pass.
 #
-# These are skipped:
-# * Two about clients without transport parameters. ngtcp2 closes the connection as
-#   it must, but with the code TRANSPORT_PARAMETER_ERROR instead of the TLS alert
-#   missing_extension.
-# * One about 0-RTT, which HTTP3::Server does not support.
+# One is skipped: it is about 0-RTT, which HTTP3::Server does not support.
 set -euo pipefail
 
 VERSION=0.1.15
-CASES=83
+CASES=85
 
 [ $# -ge 1 ] || { echo "usage: tools/h3spec.sh SERVER [PORT]" >&2; exit 2; }
 server="$1" port="${2:-23110}"
@@ -55,7 +51,7 @@ fi
 
 status=0
 "$h3spec" --no-validate --timeout=5000 \
-  --skip="quic_transport_parameters extension" --skip="CRYPTO in 0-RTT" 127.0.0.1 "$port" | tee "$work/result" || status=$?
+  --skip="CRYPTO in 0-RTT" 127.0.0.1 "$port" | tee "$work/result" || status=$?
 count="$(sed -nE 's/^([0-9]+) examples?, 0 failures$/\1/p' "$work/result")"
 if [ "$status" -ne 0 ] || [ "${count:-0}" -lt "$CASES" ] || ! kill -0 "$pid"; then
   cat "$work/server.log" >&2

@@ -12,9 +12,10 @@ and [qpack](https://github.com/http-cr/qpack).
 - Any number of requests at a time on one connection, which the client keeps, and
   replaces when necessary
 - Trailers, informational responses (103 Early Hints), `Expect: 100-continue`
-- Priorities (RFC 9218) that decide what is sent first
+- Priorities (RFC 9218) that decide what is sent first, and responses that share the
+  connection if the client has none
 - Graceful shutdown that does not lose requests
-- Limits for everything a peer can make this side hold or wait for
+- Limits for what a peer can make this side hold or wait for
 - Extended CONNECT (RFC 9220), HTTP datagrams and capsules (RFC 9297), and other
   hooks for protocols on top of HTTP/3, like WebTransport
 
@@ -27,7 +28,7 @@ dependencies:
     version: ~> 1.0
 ```
 
-Requires Crystal 1.22 or later, Linux or macOS. `shards install` uses the system's
+Requires Crystal 1.22.1 or later, Linux or macOS. `shards install` uses the system's
 OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise, which
 needs a C compiler, CMake and Perl. See the
 [ngtcp2 shard](https://github.com/http-cr/ngtcp2#installation) for details.
@@ -121,7 +122,13 @@ end
 ```
 
 If a handler raises, the client gets status 500, or a reset stream if part of the
-response was sent already; it can always tell whether a response is complete.
+response was sent already; it can always tell whether a response is complete. Only
+errors of the body of the request itself are taken for the client's fault.
+
+`HTTP3::Server#close` lets requests in progress complete for `HTTP3::Config#drain_timeout`,
+and refuses others in a way that clients repeat them. When called again meanwhile, it
+waits too, but not longer than it is told.
+
 `HTTP::Server::Response#upgrade`, and so `HTTP::WebSocketHandler`, does not work: HTTP/3
 has no such thing, and clients get an error.
 
@@ -167,10 +174,18 @@ ensure
 end
 ```
 
+Requests at the same time get equal shares of the connection, so that a large download
+does not hold up small ones. A `Priority` header says otherwise: `u=1` for what is
+urgent, and `u=3` without `i` for what is of no use until it is complete.
+
 Requests that the server has certainly not processed, because it is shutting down or
 too busy, are sent again by themselves, up to twice, if their body is a `String` or
 `Bytes`. So are requests without a body to a connection that breaks, if repeating
 them is harmless, as with `GET`.
+
+Proxies have to pass on headers that must not be compressed as such (RFC 9204 section
+7.1.3). `HTTP3::Server::Request#never_index?` tells which these are, and
+`HTTP3::Client::Request#never_index` marks them.
 
 There is no fallback to HTTP/1.1, no proxy support, and no reading of `Alt-Svc`.
 
@@ -184,12 +199,18 @@ config.max_concurrent_requests = 50       # per connection, and as many can wait
 config.header_timeout = 5.seconds
 config.read_timeout = 20.seconds          # for the next part of a request body
 config.idle_timeout = 30.seconds          # without any request
+config.max_response_body_size = 50_000_000 # for clients, decompressed; no limit by default
 config.quic.max_connections = 50_000
+config.quic.memory_limit = 1_000_000_000 # for the data of all connections
 ```
 
-All of them are per connection, except the last. `HTTP3::Config#quic` is the
+`HTTP3::Config#quic` is the
 [configuration of the transport](https://github.com/http-cr/quic#configuration), with
-the sizes of all buffers.
+the sizes of all buffers. A stream holds up to 256 KB that were received and not read,
+and up to 128 KB that were written and not sent. All connections of a server together
+hold no more than `memory_limit`, 512 MB by default, apart from a few KB per stream;
+when that is used up, connections that hold much get slower. See
+[quic](https://github.com/http-cr/quic#memory) for how this works.
 
 ### Extensions
 
@@ -244,7 +265,8 @@ end
 
 All methods can be called from any fiber, also in parallel, except that a request or a
 response belongs to its handler: one fiber may read the request while another writes the
-response, but not more. A slow handler or a slow client does not hold up anybody else.
+response, but not more. A handler that does not read a request, or a client that does
+not read a response, holds up nobody else, also on the same connection.
 
 With several threads in the execution context, connections and handlers are spread over
 them:
@@ -252,9 +274,6 @@ them:
 ```crystal
 Fiber::ExecutionContext.default.resize(System.cpu_count.to_i)
 ```
-
-Use Crystal 1.22.1 or later for that, because of
-[bugs of earlier versions](https://github.com/http-cr/quic#concurrency).
 
 ## Limitations
 
@@ -285,7 +304,7 @@ in the documentation.
 | `tools/h3spec.sh` | checks conformance with [h3spec](https://github.com/kazu-yamamoto/h3spec) |
 | `tools/interop.sh` | tests against [aioquic](https://github.com/aiortc/aioquic) in both directions |
 | `tools/browser.sh` | loads a page with a headless Chrome |
-| `tools/soak.cr` | thousands of connections and large bodies, looking for leaks and damaged data |
+| `tools/soak.cr` | thousands of connections, large and unread bodies, and servers that are replaced on a bad network, looking for leaks, damaged data, and requests that are lost or processed twice |
 | `tools/benchmark.cr` | measures requests per second, latency, throughput, memory and idle CPU time |
 
 ## Contributing
