@@ -133,8 +133,18 @@ describe HTTP3::Client do
 
   it "has the response before the body of the request is sent" do
     with_client(handler { |context| context.response << "enough" }) do |client|
-      body = ProducerIO.new { Bytes.new(1000) }
-      client.post("/", body: body, &.body_io.gets_to_end).should eq "enough"
+      busy = false
+      body = ProducerIO.new do
+        busy = true
+        sleep 1.millisecond
+        busy = false
+        Bytes.new(1000)
+      end
+      10.times do
+        client.post("/", body: body, &.body_io.gets_to_end).should eq "enough"
+        # Nobody else uses the body any more.
+        busy.should be_false
+      end
     end
   end
 
@@ -143,10 +153,10 @@ describe HTTP3::Client do
       context.request.body.try(&.skip_to_end)
       context.response << "done"
     }) do |client|
-      client.read_timeout = 50.milliseconds
+      client.read_timeout = 500.milliseconds
       remaining = 10
       body = ProducerIO.new do
-        sleep 20.milliseconds
+        sleep 70.milliseconds
         (remaining -= 1) < 0 ? Bytes.empty : Bytes.new(10)
       end
       client.post("/", body: body).body.should eq "done"
@@ -186,9 +196,12 @@ describe HTTP3::Client do
   end
 
   it "makes any number of requests on one connection" do
-    with_client(CONNECTION) do |client|
+    with_client(CONNECTION) do |client, server|
       connection = client.get("/").body
       1500.times { client.get("/").body.should eq connection }
+      # Which keep nothing about them.
+      client.connection.@requests.should be_empty
+      eventually { server.connections[0].@requests.empty? }
     end
   end
 

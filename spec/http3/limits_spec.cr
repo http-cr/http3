@@ -142,7 +142,7 @@ describe "Limits of a server" do
           streams = Array.new(10) { client.send(Raw.get("/")) }
           rejected = streams[6..].map { |stream| Raw.reset_code(stream) }
           rejected.uniq.should eq [Code::RequestRejected.value]
-          running.get.should eq 3
+          eventually { running.get == 3 }
           release.close
           streams[0, 6].each { |stream| Raw.read(stream).status.should eq "200" }
           most.get.should eq 3
@@ -177,12 +177,17 @@ describe "Limits of a server" do
     end
   end
 
-  it "does not keep any number of priorities" do
-    with_server(ECHO) do |port|
+  it "does not keep any number of priorities for requests to come" do
+    with_server(handler { |context| context.response << context.request.as(HTTP3::Server::Request).priority.urgency }) do |port|
       RawClient.open(port) do |client|
-        5000.times { |index| client.control.write(Raw.frame(0xf0700, Raw.join(Raw.varint(4 * (index + 100)), "u=1".to_slice))) }
+        128.times { |index| client.control.write(Raw.frame(0xf0700, Raw.join(Raw.varint(4 * index), "u=1".to_slice))) }
         client.session.drain(LIMIT)
-        client.request(Raw.get("/")).status.should eq "200"
+        sleep 20.milliseconds
+        client.request(Raw.get("/")).body.should eq "1"
+        129.times { |index| client.control.write(Raw.frame(0xf0700, Raw.join(Raw.varint(4 * (index + 1)), "u=1".to_slice))) }
+        client.session.drain(LIMIT)
+        sleep 20.milliseconds
+        client.request(Raw.get("/")).body.should eq "3"
       end
     end
   end

@@ -131,6 +131,15 @@ class RawClient
     stream.try &.close
   end
 
+  # The unidirectional stream of the server with this type.
+  def stream(type : Int) : QUIC::Stream
+    while stream = @session.accept_stream(LIMIT)
+      stream.read_timeout = LIMIT
+      return stream if HTTP3::Varint.read(stream) == type
+    end
+    fail "The server has no stream of type #{type}"
+  end
+
   # The code with which the server closes the connection.
   def close_code : UInt64?
     @session.wait_closed(LIMIT).code

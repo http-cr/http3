@@ -395,7 +395,11 @@ describe HTTP3::ServerConnection do
             decoder.process_encoder_instructions(data)
             decoder.write_instructions(acknowledgements)
           })
-          process.call(3, ->(data : Bytes) { encoder.process_decoder_instructions(data) })
+          acknowledged = Set(UInt64).new
+          process.call(3, ->(data : Bytes) do
+            encoder.process_decoder_instructions(data)
+            data.each { |byte| acknowledged << (byte & 0x7f).to_u64 if byte.bit(7) == 1 }
+          end)
 
           sizes = (0...4).map do
             stream = client.session.open_stream
@@ -423,8 +427,43 @@ describe HTTP3::ServerConnection do
           end
           sizes.last[0].should be < 30
           sizes.last[1].should be < 30
-          # Everything was acknowledged by the server.
+          # The server has acknowledged both the headers and what they needed.
+          eventually { acknowledged == Set{0_u64, 4_u64, 8_u64, 12_u64} }
           eventually { encoder.known_received_count == encoder.insert_count }
+        end
+      end
+    end
+
+    it "acknowledges entries that no headers have used yet" do
+      with_server(HELLO) do |port|
+        RawClient.open(port) do |client|
+          acknowledgements = client.stream(3)
+          # Allows 4096 bytes, and inserts "a: b".
+          instructions = Raw.open(client.session, 2, Bytes[0x3f, 0xe1, 0x1f, 0x41, 0x61, 0x01, 0x62])
+          acknowledgements.read_byte.should eq 1
+          2.times { instructions.write(Bytes[0x41, 0x61, 0x01, 0x62]) }
+          sum = 0
+          while sum < 2
+            sum += acknowledgements.read_byte.should_not be_nil
+          end
+          sum.should eq 2
+        end
+      end
+    end
+
+    it "tells when it gives up a stream" do
+      with_server(handler { |context| context.response << "x" unless context.request.method == "POST" }) do |port|
+        RawClient.open(port) do |client|
+          acknowledgements = client.stream(3)
+          # Its body is not read, so that there could be trailers.
+          client.send(Raw.post, fin: false)
+          acknowledgements.read_byte.should eq 0x40
+          # There cannot be anything else.
+          client.request(Raw.get("/")).body.should eq "x"
+          client.session.drain(LIMIT)
+          # Malformed ones are given up too.
+          client.send(Raw.join(Raw.post, Raw.headers([{"A", "b"}])), fin: false)
+          acknowledgements.read_byte.should eq 0x40 | 8
         end
       end
     end

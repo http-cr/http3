@@ -27,6 +27,37 @@ private class Picky < HTTP3::Extension
   end
 end
 
+# Holds every stream until *release* is closed.
+private class Busy < HTTP3::Extension
+  getter started = Atomic(Int32).new(0)
+
+  def initialize(@release : Channel(Nil))
+  end
+
+  def stream_types : Enumerable(UInt64)
+    {Toy::STREAM_TYPE}
+  end
+
+  def attach(connection : HTTP3::Connection) : HTTP3::Extension::Handler
+    Handler.new(self)
+  end
+
+  def hold(stream) : Nil
+    @started.add(1)
+    @release.receive?
+    stream.close
+  end
+
+  class Handler < HTTP3::Extension::Handler
+    def initialize(@busy : Busy)
+    end
+
+    def accept_stream(type : UInt64, stream : QUIC::Stream) : Nil
+      @busy.hold(stream)
+    end
+  end
+end
+
 # Runs the block with a connection between extensions of both sides.
 private def with_toys(server_toy = Toy.new, client_toy = Toy.new, handler = NOTHING, config = HTTP3::Config.new, &)
   with_server(handler, config, extensions: {server_toy}) do |port, server|
@@ -120,7 +151,7 @@ describe HTTP3::Extension do
       end
       nil
     end
-    with_toys(Toy.new(respond: refuse)) do |client|
+    with_toys(Toy.new(respond: refuse)) do |client, server|
       tunnel = connect(client)
       error = expect_raises(HTTP3::TunnelRefusedError) { tunnel.wait_accepted }
       error.response.status.should eq HTTP::Status::FORBIDDEN
@@ -139,6 +170,8 @@ describe HTTP3::Extension do
         expect_raises(QUIC::StreamReset) { other.wait_accepted }.code.should eq 0x1234
       end.close
       client.get("/").status_code.should eq 200
+      # Nothing waits for their datagrams.
+      eventually { server.connections[0].@datagrams.as(HTTP3::DatagramRouter).@queues.empty? }
     end
   end
 
@@ -273,6 +306,27 @@ describe HTTP3::Extension do
         client.request(Raw.get("/")).status.should eq "200"
         send.call("3")
         client.close_code.should eq 0x4321
+      end
+    end
+  end
+
+  it "gets no more streams at a time than allowed, even if they are reset" do
+    release = Channel(Nil).new
+    extension = Busy.new(release)
+    with_server(NOTHING, extensions: {extension}) do |port, server|
+      RawClient.open(port) do |client|
+        limit = server.config.quic.max_streams_uni
+        streams = (0...limit * 2).map do |index|
+          stream = Raw.open(client.session, Toy::STREAM_TYPE.to_i, "x".to_slice)
+          client.session.drain(LIMIT)
+          # Makes room, as far as the transport is concerned.
+          stream.reset(0) if index < limit
+          stream
+        end
+        eventually { streams.last.stop_code == HTTP3::ErrorCode::ExcessiveLoad.value }
+        extension.started.get.should be <= limit
+        release.close
+        client.request(Raw.get("/")).status.should eq "200"
       end
     end
   end
