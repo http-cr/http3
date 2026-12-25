@@ -89,21 +89,24 @@ class Service
     when "/"
       response.content_type = "text/html; charset=utf-8"
       response.print PAGE
-    when "/echo"   then request.body.try { |body| IO.copy(body, response) }
-    when "/digest" then response.print Service.digest(request.body || IO::Memory.new)
-    when "/headers"
-      request.headers.each { |name, values| response.headers[name] = values if name.downcase.starts_with?("x-") }
-      request.body.try(&.skip_to_end)
-      if request.is_a?(HTTP3::Server::Request) && response.is_a?(HTTP3::Server::Response)
-        request.trailers.try { |trailers| response.trailers.merge!(trailers.to_h) }
-      end
-      response.print "x"
+    when "/echo"    then request.body.try { |body| IO.copy(body, response) }
+    when "/digest"  then response.print Service.digest(request.body || IO::Memory.new)
+    when "/headers" then return_headers(request, response)
     when .starts_with?("/bytes/")
       size = path.lchop("/bytes/").to_i64? || return response.respond_with_status(:bad_request)
       response.content_length = size
       Service.content(size) { |slice| response.write(slice) }
     else response.respond_with_status(:not_found)
     end
+  end
+
+  private def return_headers(request, response) : Nil
+    request.headers.each { |name, values| response.headers[name] = values if name.downcase.starts_with?("x-") }
+    request.body.try(&.skip_to_end)
+    if request.is_a?(HTTP3::Server::Request) && response.is_a?(HTTP3::Server::Response)
+      request.trailers.try { |trailers| response.trailers.merge!(trailers.to_h) }
+    end
+    response.print "x"
   end
 
   class Echo < HTTP3::Extension

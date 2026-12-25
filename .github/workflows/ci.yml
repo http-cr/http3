@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main]
   pull_request:
-    branches: [ main, develop ]
+    branches: [main]
+  schedule:
+    # Finds out when new versions of Crystal, OpenSSL or ngtcp2 break something.
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
@@ -15,212 +18,96 @@ concurrency:
 
 jobs:
   test:
-    name: Run Tests
-    runs-on: ubuntu-latest
-
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            os: ubuntu-24.04
+            crystal: latest
+            threads: 4
+            h3spec: true
+            browser: true
+          - name: Ubuntu 24.04 ARM
+            os: ubuntu-24.04-arm
+            crystal: latest
+            threads: 4
+          # Bugs of its standard library forbid several threads.
+          - name: Ubuntu 22.04, oldest Crystal
+            os: ubuntu-22.04
+            crystal: "1.22.0"
+            threads: 1
+          - name: macOS
+            os: macos-15
+            crystal: latest
+            threads: 3
+            h3spec: true
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Configure Git for private dependencies
-        env:
-          GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
+      - uses: actions/checkout@v4
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: ${{ matrix.crystal }}
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
         run: |
-          if [ -n "$GH_TOKEN" ]; then
-            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          fi
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake perl pkg-config libssl-dev
+      - name: Install libraries (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install cmake libngtcp2 openssl pkgconf
+          openssl="$(brew deps --installed libngtcp2 | grep -m1 '^openssl')"
+          echo "PKG_CONFIG_PATH=$(brew --prefix "$openssl")/lib/pkgconfig" >> "$GITHUB_ENV"
+      # Also builds OpenSSL and ngtcp2 if the system has none that fit.
+      - run: shards install
+      - name: Run the specs
+        run: crystal spec --warnings=all --error-on-warnings
+      - name: Run the specs on several threads
+        if: matrix.threads > 1
+        run: SPEC_THREADS=${{ matrix.threads }} crystal spec
+      - name: Build the tools
+        run: |
+          mkdir -p bin
+          for tool in server interop_client soak benchmark; do
+            crystal build --release --warnings=all --error-on-warnings "tools/$tool.cr" -o "bin/$tool"
+          done
+      - name: Look for leaks and races
+        run: |
+          bin/soak 2000 1
+          bin/soak 6000 ${{ matrix.threads }}
+      - run: bin/benchmark
+      - uses: actions/setup-python@v5
         with:
-          crystal: latest
-
-      - name: Cache shards
-        uses: actions/cache@v4
-        with:
-          path: lib
-          key: ${{ runner.os }}-shards-${{ hashFiles('shard.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-shards-
-
-      - name: Install dependencies
-        run: shards install
-
-      - name: Run tests
-        run: crystal spec --verbose --error-trace --warnings=all
-
-  format:
-    name: Check Formatting
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
-
-      - name: Check code formatting
-        run: crystal tool format --check
+          python-version: "3.13"
+      - name: Test against aioquic
+        run: |
+          python -m pip install -r tools/requirements.txt
+          PYTHON=python tools/interop.sh bin/interop_client bin/server
+      - name: Check conformance with h3spec
+        if: matrix.h3spec
+        run: tools/h3spec.sh bin/server
+      - name: Load a page with Chrome
+        if: matrix.browser
+        run: tools/browser.sh bin/server
 
   lint:
-    name: Run Ameba Linter
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
+      - uses: crystal-lang/install-crystal@v1
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake perl pkg-config libssl-dev
+      - run: shards install
+      - run: crystal tool format --check src spec tools
+      - name: Check the shell scripts
+        run: shellcheck tools/*.sh spec/fixtures/*.sh
+      - run: crystal docs --error-on-warnings
       - name: Run Ameba
-        uses: docker://ghcr.io/crystal-ameba/ameba
-
-  build:
-    name: Build Examples & Tools
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Configure Git for private dependencies
-        env:
-          GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
-        run: |
-          if [ -n "$GH_TOKEN" ]; then
-            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          fi
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
+        uses: docker://ghcr.io/crystal-ameba/ameba:1.6.4
         with:
-          crystal: latest
-
-      - name: Cache shards
-        uses: actions/cache@v4
-        with:
-          path: lib
-          key: ${{ runner.os }}-shards-${{ hashFiles('shard.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-shards-
-
-      - name: Install dependencies
-        run: shards install
-
-      - name: Type-check examples and h3spec server
-        run: |
-          for file in \
-            examples/server.cr \
-            examples/tls_server.cr \
-            examples/single_client_server.cr \
-            examples/multi_client_server.cr \
-            examples/production_server.cr \
-            examples/production_http3_server.cr \
-            tools/h3spec_server.cr; do
-            echo "Checking $file"
-            crystal build --no-codegen --warnings=all "$file"
-          done
-
-      - name: Check release mode compilation
-        run: |
-          crystal build --release --no-codegen --warnings=all examples/server.cr
-          crystal build --release --no-codegen --warnings=all tools/h3spec_server.cr
-
-  h3spec:
-    name: h3spec & aioquic Conformance Testing
-    runs-on: ubuntu-latest
-    needs: [test, build]
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Configure Git for private dependencies
-        env:
-          GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
-        run: |
-          if [ -n "$GH_TOKEN" ]; then
-            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          fi
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Cache shards
-        uses: actions/cache@v4
-        with:
-          path: lib
-          key: ${{ runner.os }}-shards-${{ hashFiles('shard.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-shards-
-
-      - name: Install dependencies
-        run: shards install
-
-      - name: Install h3spec
-        run: |
-          curl -fsSL -o /tmp/h3spec https://github.com/kazu-yamamoto/h3spec/releases/latest/download/h3spec-linux-x86_64
-          chmod +x /tmp/h3spec
-          sudo mv /tmp/h3spec /usr/local/bin/h3spec
-
-      - name: Install aioquic
-        run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install aioquic
-
-      - name: Generate ephemeral TLS certificates
-        run: |
-          cd tools
-          ./generate_certs.sh
-
-      - name: Build h3spec test server
-        run: crystal build --warnings=all tools/h3spec_server.cr -o tools/h3spec_server
-
-      - name: Run h3spec and aioquic HTTP/3 conformance tests
-        run: |
-          set -euo pipefail
-
-          H3SPEC_HOST=127.0.0.1 \
-          H3SPEC_PORT=4433 \
-          H3SPEC_CERT=tools/localhost.crt \
-          H3SPEC_KEY=tools/localhost.key \
-          ./tools/h3spec_server > tools/server.log 2>&1 &
-          SERVER_PID=$!
-
-          cleanup() {
-            local status=$?
-            if kill -0 "$SERVER_PID" 2>/dev/null; then
-              kill "$SERVER_PID" 2>/dev/null || true
-              wait "$SERVER_PID" 2>/dev/null || true
-            fi
-            if [ "$status" -ne 0 ]; then
-              echo "=== tools/server.log ==="
-              cat tools/server.log || true
-            fi
-          }
-          trap cleanup EXIT
-
-          for i in $(seq 1 20); do
-            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-              echo "h3spec_server exited prematurely"
-              exit 1
-            fi
-            if grep -q "Server ready!" tools/server.log 2>/dev/null; then
-              break
-            fi
-            sleep 0.25
-          done
-
-          echo "=== Running h3spec ==="
-          h3spec 127.0.0.1 4433 --no-validate --timeout=2000 --match "/HTTP/3 servers/"
-
-          echo "=== Running aioquic HTTP/3 interop ==="
-          python3 tools/interop_aioquic_h3.py --host 127.0.0.1 --port 4433 --server-name localhost
+          args: src spec tools
