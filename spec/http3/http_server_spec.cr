@@ -35,6 +35,16 @@ ensure
   socket.try(&.close)
 end
 
+private class BrokenLog < Log::Backend
+  def initialize
+    super(:direct)
+  end
+
+  def write(entry : Log::Entry) : NoReturn
+    raise IO::Error.new("Disk full")
+  end
+end
+
 describe "HTTP::Server together with HTTP3::Server" do
   it "serves all versions with the same handlers" do
     with_both do |server, _, ports|
@@ -111,6 +121,20 @@ describe "HTTP::Server together with HTTP3::Server" do
       logs.check(:error, /cannot run/)
     end
     http3.close
+  end
+
+  it "gives up even if that cannot be logged" do
+    http3 = HTTP3::Server.new(Fixtures.server_context, handler { })
+    http3.bind("127.0.0.1", 0)
+    spawn { http3.listen }
+    eventually { http3.listening? }
+    server = HTTP::Server.new { }
+    server.bind(http3.listener)
+    Log.setup("http3", :error, BrokenLog.new)
+    server.listen
+    http3.close
+  ensure
+    Log.setup(:none)
   end
 
   it "needs an address" do

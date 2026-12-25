@@ -8,16 +8,20 @@ module HTTP3
 
       def initialize(@server : HTTP3::Server)
         @closed = Channel(Nil).new
+        @failed = false
       end
 
       # Runs the server, and returns when all requests are done after `#close`.
       def accept? : IO?
+        return if @failed
         begin
           @server.listen
         rescue error
           # `HTTP::Server` would call this again and again, and never let anybody else
           # run.
           unless @server.closed?
+            # Before anything else can fail.
+            @failed = true
             Log.error(exception: error) { "The HTTP/3 server cannot run" }
             return
           end
