@@ -52,7 +52,8 @@ fi
 status=0
 "$h3spec" --no-validate --timeout=5000 \
   --skip="CRYPTO in 0-RTT" 127.0.0.1 "$port" | tee "$work/result" || status=$?
-count="$(sed -nE 's/^([0-9]+) examples?, 0 failures$/\1/p' "$work/result")"
+# It colors its output if it believes that the terminal can do that, as in CI.
+count="$(sed -E $'s/\x1b\\[[0-9;]*m//g' "$work/result" | sed -nE 's/^([0-9]+) examples?, 0 failures$/\1/p')"
 if [ "$status" -ne 0 ] || [ "${count:-0}" -lt "$CASES" ] || ! kill -0 "$pid"; then
   cat "$work/server.log" >&2
   echo "FAILED: ${count:-not all} cases passed, expected $CASES" >&2
