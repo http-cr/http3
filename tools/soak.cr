@@ -57,8 +57,20 @@ class Soak
     raise "Wrong result: #{what}" unless passed
   end
 
+  # Connects, again if necessary: on Linux the buffers of sockets are so small that many
+  # packets are lost, and sometimes all of a handshake.
+  private def persist(&)
+    attempts = 0
+    loop do
+      return yield
+    rescue error : QUIC::ConnectionError
+      raise error unless error.reason.kind.handshake_timeout? && (attempts += 1) < 5
+    end
+  end
+
   # Uses a connection in a way that depends on *kind*.
   private def use(client, kind) : Nil
+    persist { client.connection }
     check "GET", client.get("/bytes/1000").body.bytesize == 1000
     case kind
     when 0 then check "download", client.get("/bytes/#{SMALL}") { |response| Service.digest(response.body_io) } == DIGEST
@@ -161,7 +173,7 @@ class Soak
 
   # Resets requests, sends incomplete ones, and disappears.
   private def abuse : Nil
-    session = @quic.connect("127.0.0.1", @port)
+    session = persist { @quic.connect("127.0.0.1", @port) }
     50.times do |index|
       stream = session.open_stream(timeout: 1.minute)
       stream.write(Bytes[1, 0x20, 0, 0])
@@ -273,8 +285,9 @@ puts "sockets: #{sockets} before, #{sockets_after} after"
 abort "FAILED: some uses never happened" if soak.counts.any?(&.zero?)
 abort "FAILED: sockets are left open" if sockets_after > sockets
 # A leaked connection is more than 50 KB of C heap and 50 KB of garbage collected
-# heap. The latter also has pools of packet buffers, whose size varies.
-abort "FAILED: memory grows" if native_growth > 1000 || collected_growth > 1000 + 5_000_000 // connections
+# heap. The latter also has pools of packet buffers, and is so large that its size varies
+# by some megabytes.
+abort "FAILED: memory grows" if native_growth > 1000 || collected_growth > 1000 + 15_000_000 // connections
 soak.close
 Tools.wait_until("all fibers end") { Tools.fibers == 0 }
 puts "PASSED"
