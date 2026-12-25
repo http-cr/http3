@@ -284,6 +284,11 @@ them:
 Fiber::ExecutionContext.default.resize(System.cpu_count.to_i)
 ```
 
+On x86-64 Linux, set the environment variable `GC_MAXIMUM_HEAP_SIZE` for servers, for
+example to `4G`: without a limit, the garbage collector of Crystal 1.22 can get stuck
+when a program that has had thousands of fibers allocates a large body in one piece. See
+[quic](https://github.com/http-cr/quic#concurrency).
+
 ## Limitations
 
 - No server push. Browsers have dropped it. The client does not allow it, as is its

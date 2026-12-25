@@ -107,9 +107,9 @@ private class Busy < HTTP3::Extension
 end
 
 # Runs the block with a connection between extensions of both sides.
-private def with_toys(server_toy = Toy.new, client_toy = Toy.new, handler = NOTHING, config = HTTP3::Config.new, &)
+private def with_toys(server_toy = Toy.new, client_toy = Toy.new, handler = NOTHING, config = HTTP3::Config.new, client_config = HTTP3::Config.new, &)
   with_server(handler, config, extensions: {server_toy}) do |port, server|
-    client = new_client(port, extensions: {client_toy})
+    client = new_client(port, config: client_config, extensions: {client_toy})
     begin
       yield client, server
     ensure
@@ -262,7 +262,10 @@ describe HTTP3::Extension do
 
   it "passes datagrams to the tunnel they are for" do
     server_toy = Toy.new
-    with_toys(server_toy) do |client|
+    # Without probes for larger packets, which could change the size meanwhile.
+    client_config = HTTP3::Config.new
+    client_config.quic.max_udp_payload_size = 1200
+    with_toys(server_toy, client_config: client_config) do |client|
       tunnels = Array.new(3) { connect(client).tap(&.wait_accepted) }
       size = tunnels[0].max_datagram_size.should_not be_nil
       tunnels.each_with_index do |tunnel, index|
