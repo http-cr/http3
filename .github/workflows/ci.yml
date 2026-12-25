@@ -35,11 +35,10 @@ jobs:
             os: ubuntu-24.04-arm
             crystal: latest
             threads: 4
-          # Bugs of its standard library forbid several threads.
           - name: Ubuntu 22.04, oldest Crystal
             os: ubuntu-22.04
-            crystal: "1.22.0"
-            threads: 1
+            crystal: "1.22.1"
+            threads: 4
           - name: macOS
             os: macos-15
             crystal: latest
@@ -66,7 +65,6 @@ jobs:
       - name: Run the specs
         run: crystal spec --warnings=all --error-on-warnings
       - name: Run the specs on several threads
-        if: matrix.threads > 1
         run: SPEC_THREADS=${{ matrix.threads }} crystal spec
       - name: Build the tools
         run: |
@@ -74,7 +72,7 @@ jobs:
           for tool in server interop_client soak benchmark; do
             crystal build --release --warnings=all --error-on-warnings "tools/$tool.cr" -o "bin/$tool"
           done
-      - name: Look for leaks and races
+      - name: Look for leaks, races, and requests that are lost or repeated
         run: |
           bin/soak 2000 1
           bin/soak 6000 ${{ matrix.threads }}

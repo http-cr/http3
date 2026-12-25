@@ -1,5 +1,6 @@
-# Opens, uses and closes thousands of connections, and moves large bodies, and fails
-# if data is damaged, or memory, fibers or sockets are not returned:
+# Opens, uses and closes thousands of connections, moves large bodies, and replaces
+# servers while clients are at work on a bad network. Fails if data is damaged, memory,
+# fibers or sockets are not returned, or requests are lost or processed twice:
 #
 #     soak [CONNECTIONS [THREADS [CONCURRENCY]]]
 #
@@ -7,6 +8,7 @@
 require "wait_group"
 require "./support/service"
 require "./support/measure"
+require "./support/handover"
 
 connections = (ARGV[0]? || 2000).to_i
 threads = (ARGV[1]? || 4).to_i
@@ -20,13 +22,24 @@ class Soak
   SMALL  =     200_000_i64
   DIGEST = Service.digest(Service::Content.new(SMALL))
 
+  # Lets clients wait before it looks at the body of requests that ask for it.
+  private class Hesitant
+    include HTTP::Handler
+
+    def call(context : HTTP::Server::Context) : Nil
+      sleep 50.milliseconds if context.request.headers["X-Hesitate"]?
+      call_next(context)
+    end
+  end
+
   # How often each kind of use was completed.
-  getter counts = Array(Int32).new(8, 0)
+  getter counts = Array(Int32).new(9, 0)
   @counts_mutex = Sync::Mutex.new
   @port : Int32
 
   def initialize
-    @server = HTTP3::Server.new(Fixtures.server_context, Service.new, extensions: {Service::Echo.new})
+    handlers = {Hesitant.new, Service.new}.map(&.as(HTTP::Handler)).to_a
+    @server = HTTP3::Server.new(Fixtures.server_context, handlers, extensions: {Service::Echo.new})
     @port = @server.bind("127.0.0.1", 0).port
     # Clients with contexts of their own would hold all authorities of the system.
     @quic = QUIC::Client.new(alpn: {HTTP3::ALPN}, tls: Fixtures.client_context)
@@ -58,6 +71,7 @@ class Soak
     when 5 then tunnel(client)
     when 6 then abuse
     when 7 then close_early(client)
+    when 8 then ignore_bodies(client)
     end
     @counts_mutex.synchronize { @counts[kind] += 1 }
   end
@@ -83,6 +97,42 @@ class Soak
     Fiber.yield
     client.close
     group.wait
+  end
+
+  # Neither responses that this side does not read, nor requests that the server does
+  # not read, may hold up others.
+  private def ignore_bodies(client) : Nil
+    release = Channel(Nil).new
+    begun = WaitGroup.new(6)
+    finished = WaitGroup.new(12)
+    failures = Atomic(Int32).new(0)
+    6.times do
+      spawn do
+        passed = client.get("/bytes/#{SMALL * 2}") do |response|
+          begun.done
+          release.receive?
+          Service.digest(response.body_io).starts_with?("#{SMALL * 2} ")
+        end
+        failures.add(1) unless passed
+      rescue IO::Error
+        failures.add(1)
+      ensure
+        finished.done
+      end
+      spawn do
+        reply = client.post("/digest", HTTP::Headers{"X-Hesitate" => "1"}, Service::Content.new(SMALL * 2)).body
+        failures.add(1) unless reply.starts_with?("#{SMALL * 2} ")
+      rescue IO::Error
+        failures.add(1)
+      ensure
+        finished.done
+      end
+    end
+    begun.wait
+    check "GET next to unread bodies", client.get("/bytes/#{SMALL}").body.bytesize == SMALL
+    release.close
+    finished.wait
+    check "unread bodies", failures.get == 0
   end
 
   private def parallel(client) : Nil
@@ -132,7 +182,7 @@ class Soak
         group.spawn do
           while (index = used.add(1)) < count
             client = clients.receive
-            use(client, index % 8)
+            use(client, index % 9)
             client.close
             clients.send(client)
           end
@@ -179,6 +229,8 @@ class Soak
   private def settle : Nil
     Tools.wait_until("connections of the server end") { @server.connections.empty? }
     Tools.wait_until("fibers end") { Tools.fibers == 1 }
+    used = @server.@quic.@endpoint.try(&.budget.used)
+    abort "FAILED: #{used} bytes of the shared memory are taken" unless used == 0
   end
 
   def close : Nil
@@ -188,6 +240,12 @@ end
 
 Log.setup(:error)
 Tools.use_threads(threads)
+
+handover = Handover.new
+handover.run(connections // 50)
+puts "#{connections // 50} servers replaced: #{handover.answered.get} requests, each processed once"
+Tools.wait_until("fibers of the servers end") { Tools.fibers == 0 }
+
 soak = Soak.new
 growth = soak.large
 puts "#{Soak::LARGE // 1_000_000} MB up and down: resident memory grew by #{growth // 1_000_000} MB"
