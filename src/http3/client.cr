@@ -1,84 +1,84 @@
-require "http/client"
-require "openssl"
-require "quic"
-require "./connection"
-require "./stream"
-require "./extended_connect"
-
 module HTTP3
-  # HTTP/3 client (RFC 9114) with support for RFC 9220 Extended CONNECT and
-  # WebTransport (`draft-ietf-webtrans-http3`).
-  #
-  # Lazily establishes a QUIC/TLS 1.3 connection (`ALPN: "h3"`) on the first
-  # request and reuses it for subsequent multiplexed requests.
+  # An HTTP/3 client. It is an `HTTP::Client`, with all of its methods, but several
+  # fibers can use it at the same time.
   #
   # ```
-  # require "http3"
+  # client = HTTP3::Client.new("localhost", 4433)
+  # client.get("/").status_code # => 200
   #
-  # HTTP3::Client.new("example.com", 443) do |client|
-  #   response = client.get("/")
-  #   puts response.status_code
-  #   puts response.body
+  # client.post("/upload", body: File.open("ca.crt")) do |response|
+  #   response.body_io.gets_to_end
   # end
+  # client.close
   # ```
-  class Client
-    # Remote hostname or IP address to connect to.
-    #
-    # ```
-    # client = HTTP3::Client.new("example.com", 443)
-    # client.host # => "example.com"
-    # ```
-    getter host : String
+  #
+  # The client connects when it has to, and keeps the connection for further
+  # requests, all of which share it. If the server closes it or goes away, the next
+  # request makes a new one.
+  #
+  # By default the certificate of the server has to be for the host, and issued by
+  # an authority that the system trusts. To trust another one, pass a TLS context,
+  # which must not be used for anything else. To decide yourself, pass
+  # *verify_certificate*:
+  #
+  # ```
+  # trusted = Bytes.new(32)
+  # HTTP3::Client.new("localhost", 4433, verify_certificate: ->(certificate : QUIC::Certificate) {
+  #   certificate.fingerprint == trusted
+  # })
+  # ```
+  #
+  # ### Differences to `HTTP::Client`
+  #
+  # * It is for `https` only, and does not fall back to HTTP/1.1.
+  # * There is no `Connection` header, and no `dns_timeout`.
+  # * If the response has begun before the request body was sent, it is available at
+  #   once. The rest of the body is sent meanwhile, by another fiber, which has ended
+  #   when the method returns.
+  # * Requests that the server has certainly not processed are sent again on a new
+  #   connection, if their body can be read again.
+  class Client < HTTP::Client
+    # How often to send a request that the server refuses to look at.
+    private MAX_ATTEMPTS = 3
 
-    # Remote UDP port to connect to (default `443`).
-    #
-    # ```
-    # client = HTTP3::Client.new("example.com", 8443)
-    # client.port # => 8443
-    # ```
-    getter port : Int32
+    getter config : Config
 
-    # Whether the `:scheme` pseudo-header uses `"https"` (`true`) or `"http"` (`false`).
-    #
-    # ```
-    # client = HTTP3::Client.new("example.com")
-    # client.tls # => true
-    # ```
-    # ameba:disable Naming/QueryBoolMethods
-    getter tls : Bool
+    @quic : QUIC::Client
+    @extensions : Array(Extension)
+    @settings : Settings
+    @connector : Connector
 
-    # Handshake and connection timeout.
-    #
-    # ```
-    # client = HTTP3::Client.new("example.com", timeout: 10.seconds)
-    # client.timeout # => 10.seconds
-    # ```
-    getter timeout : Time::Span
+    # Raises `ArgumentError` if *host* is more than that, or *tls* is false.
+    def initialize(host : String, port : Int? = nil, tls : TLSContext = true, *, config : Config = Config.new,
+                   extensions : Enumerable(Extension) = [] of Extension, verify_certificate : (QUIC::Certificate -> Bool)? = nil)
+      raise ArgumentError.new("HTTP/3 always uses TLS") if tls == false
+      super(host, port, tls || true)
+      @config = config.dup
+      @extensions = extensions.map(&.as(Extension)).to_a
+      @config.quic.datagrams = @extensions.any?(&.datagrams?)
+      @settings = Connection.settings(@config, @extensions, server: false)
+      @quic = QUIC::Client.new(alpn: {ALPN}, tls: @tls.as(OpenSSL::SSL::Context::Client), config: @config.quic, verify_certificate: verify_certificate)
+      name = host.starts_with?('[') ? host[1..-2] : host.rchop('.')
+      @connector = Connector.new(@quic, name, @port, @config, @settings, @extensions)
+    end
 
-    @endpoint : QUIC::Endpoint?
-    @quic_session : QUIC::Session?
-    @connection : Connection?
-    @ssl_context : OpenSSL::SSL::Context::Client?
-    @verify_mode : OpenSSL::SSL::VerifyMode
+    # Same, for the host and port of *uri*.
+    def self.new(uri : URI, tls : TLSContext = true, *, config : Config = Config.new,
+                 extensions : Enumerable(Extension) = [] of Extension, verify_certificate : (QUIC::Certificate -> Bool)? = nil) : self
+      raise ArgumentError.new("Unsupported scheme: #{uri.scheme.inspect}") unless uri.scheme == "https"
+      new(validate_host(uri), uri.port, tls, config: config, extensions: extensions, verify_certificate: verify_certificate)
+    end
 
-    # Creates a new `Client`, yields it to the block, and ensures `#close` is
-    # called when the block returns or raises.
-    #
-    # ```
-    # HTTP3::Client.new("example.com", 443) do |client|
-    #   puts client.get("/").body
-    # end
-    # ```
-    def self.new(
-      host : String,
-      port : Int32 = 443,
-      tls : Bool = true,
-      verify_mode : OpenSSL::SSL::VerifyMode = OpenSSL::SSL::VerifyMode::PEER,
-      ssl_context : OpenSSL::SSL::Context::Client? = nil,
-      timeout : Time::Span = 30.seconds,
-      &
-    )
-      client = new(host, port, tls, verify_mode, ssl_context, timeout)
+    # Same as the others, but passes the client to the block, and closes it at the
+    # end.
+    def self.new(host_or_uri : String | URI, port : Int? = nil, tls : TLSContext = true, *, config : Config = Config.new,
+                 extensions : Enumerable(Extension) = [] of Extension, verify_certificate : (QUIC::Certificate -> Bool)? = nil, &)
+      client =
+        if host_or_uri.is_a?(URI)
+          new(host_or_uri, tls, config: config, extensions: extensions, verify_certificate: verify_certificate)
+        else
+          new(host_or_uri, port, tls, config: config, extensions: extensions, verify_certificate: verify_certificate)
+        end
       begin
         yield client
       ensure
@@ -86,295 +86,77 @@ module HTTP3
       end
     end
 
-    # Creates a new `Client` targeting `host` and `port`.
-    #
-    # The underlying QUIC connection is established lazily on the first request.
-    # Call `#close` when finished to release the UDP socket and QUIC session.
-    #
-    # ```
-    # client = HTTP3::Client.new("127.0.0.1", 8443, verify_mode: OpenSSL::SSL::VerifyMode::NONE)
-    # response = client.get("/health")
-    # client.close
-    # ```
-    def initialize(
-      @host : String,
-      @port : Int32 = 443,
-      @tls : Bool = true,
-      @verify_mode : OpenSSL::SSL::VerifyMode = OpenSSL::SSL::VerifyMode::PEER,
-      @ssl_context : OpenSSL::SSL::Context::Client? = nil,
-      @timeout : Time::Span = 30.seconds,
-    )
+    # The connection to the server, which is made if there is none that can be used.
+    # For extensions.
+    def connection : ClientConnection
+      @connector.connection(@connect_timeout)
     end
 
-    # Sends an HTTP/3 `GET` request to `path`.
-    #
-    # ```
-    # response = client.get("/api/items", HTTP::Headers{"accept" => "application/json"})
-    # ```
-    def get(path : String, headers : HTTP::Headers? = nil) : HTTP::Client::Response
-      exec("GET", path, headers, nil)
-    end
-
-    # Sends an HTTP/3 `POST` request to `path` with an optional `body`.
-    #
-    # ```
-    # response = client.post("/api/items", body: %({"name":"widget"}))
-    # ```
-    def post(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO? = nil) : HTTP::Client::Response
-      exec("POST", path, headers, body)
-    end
-
-    # Sends an HTTP/3 `PUT` request to `path` with an optional `body`.
-    #
-    # ```
-    # response = client.put("/api/items/1", body: %({"name":"updated"}))
-    # ```
-    def put(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO? = nil) : HTTP::Client::Response
-      exec("PUT", path, headers, body)
-    end
-
-    # Sends an HTTP/3 `DELETE` request to `path`.
-    #
-    # ```
-    # response = client.delete("/api/items/1")
-    # ```
-    def delete(path : String, headers : HTTP::Headers? = nil) : HTTP::Client::Response
-      exec("DELETE", path, headers, nil)
-    end
-
-    # Sends an HTTP/3 `HEAD` request to `path`.
-    #
-    # ```
-    # response = client.head("/index.html")
-    # ```
-    def head(path : String, headers : HTTP::Headers? = nil) : HTTP::Client::Response
-      exec("HEAD", path, headers, nil)
-    end
-
-    # Sends an HTTP/3 `OPTIONS` request to `path`.
-    #
-    # ```
-    # response = client.options("/api/items")
-    # ```
-    def options(path : String, headers : HTTP::Headers? = nil) : HTTP::Client::Response
-      exec("OPTIONS", path, headers, nil)
-    end
-
-    # Sends an HTTP/3 `PATCH` request to `path` with an optional `body`.
-    #
-    # ```
-    # response = client.patch("/api/items/1", body: %({"active":true}))
-    # ```
-    def patch(path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO? = nil) : HTTP::Client::Response
-      exec("PATCH", path, headers, body)
-    end
-
-    # Opens a WebTransport session over HTTP/3 using RFC 9220 Extended CONNECT
-    # (`:protocol = "webtransport"`).
-    #
-    # Raises `HTTP3::Exception` (`Error::REQUEST_REJECTED`) if the server
-    # responds with a non-2xx HTTP status.
-    #
-    # ```
-    # session = client.connect_webtransport("/wt")
-    # session.send_datagram("ping".to_slice)
-    # session.close
-    # ```
-    def connect_webtransport(path : String, headers : HTTP::Headers? = nil) : WebTransportSession
-      connection = ensure_connection!
-      stream = connection.create_request_stream
-
-      req_headers = HTTP::Headers.new
-      req_headers[":method"] = "CONNECT"
-      req_headers[":protocol"] = "webtransport"
-      req_headers[":scheme"] = @tls ? "https" : "http"
-      req_headers[":authority"] = @port == 443 ? @host : "#{@host}:#{@port}"
-      req_headers[":path"] = path
-
-      if headers
-        headers.each do |name, values|
-          lower = name.downcase
-          values.each { |v| req_headers.add(lower, v) }
-        end
-      end
-
-      stream.send_headers(req_headers, validate: false)
-      resp_headers = stream.read_headers
-      status = resp_headers[":status"]?.try(&.to_i?) || 0
-      unless status >= 200 && status < 300
-        stream.finish
-        raise HTTP3::Exception.new(
-          HTTP3::Error::REQUEST_REJECTED,
-          "WebTransport CONNECT rejected with HTTP status #{status}"
-        )
-      end
-
-      WebTransportSession.new(stream, path, resp_headers)
-    end
-
-    # Executes an arbitrary HTTP/3 request (`method`, `path`, optional `headers`
-    # and `body`) and returns a standard `HTTP::Client::Response`.
-    #
-    # ```
-    # response = client.exec("POST", "/submit", HTTP::Headers{"content-type" => "text/plain"}, "hello")
-    # response.status_code # => 200
-    # ```
-    def exec(method : String, path : String, headers : HTTP::Headers? = nil, body : String | Bytes | IO? = nil) : HTTP::Client::Response
-      connection = ensure_connection!
-      stream = connection.create_request_stream
-
-      begin
-        request_headers = HTTP::Headers.new
-        request_headers[":method"] = method.upcase
-        request_headers[":scheme"] = @tls ? "https" : "http"
-        request_headers[":authority"] = @port == 443 ? @host : "#{@host}:#{@port}"
-        request_headers[":path"] = path
-
-        if headers
-          headers.each do |name, values|
-            lower = name.downcase
-            values.each { |value| request_headers.add(lower, value) }
-          end
-        end
-
-        body_bytes = case body
-                     when String then body.to_slice
-                     when Bytes  then body
-                     when IO     then body.gets_to_end.to_slice
-                     else             Bytes.empty
-                     end
-
-        request_headers["content-length"] = body_bytes.size.to_s unless body_bytes.empty?
-
-        stream.send_headers(request_headers)
-        stream.send_data(body_bytes) unless body_bytes.empty?
-        stream.finish
-
-        read_response(stream)
-      rescue ex : HTTP3::Exception
-        raise ex
-      rescue ex
-        raise HTTP3::Exception.new(HTTP3::Error::INTERNAL_ERROR, "Request failed: #{ex.message}")
-      end
-    end
-
-    private def read_response(stream : Stream) : HTTP::Client::Response
-      response_headers = stream.read_headers
-
-      status_str = response_headers[":status"]?
-      unless status_str
-        raise HTTP3::Exception.new(HTTP3::Error::MESSAGE_ERROR, "Missing :status pseudo-header")
-      end
-      status_code = status_str.to_i
-      response_headers.delete(":status")
-
-      body_io = IO::Memory.new
-      begin
-        loop do
-          data = stream.read_data
-          break if data.nil?
-          body_io.write(data) unless data.empty?
-        end
-      rescue IO::EOFError
-      end
-
-      if trailers = stream.read_trailers
-        trailers.each do |name, values|
-          values.each { |value| response_headers.add(name, value) }
-        end
-      end
-
-      HTTP::Client::Response.new(
-        status_code: status_code,
-        body: body_io.to_s,
-        headers: response_headers,
-        version: "HTTP/3.0"
-      )
-    rescue ex : HTTP3::Exception
-      raise ex
-    rescue ex
-      raise HTTP3::Exception.new(HTTP3::Error::INTERNAL_ERROR, "Error reading response: #{ex.message}")
-    end
-
-    private def ensure_connection! : Connection
-      if conn = @connection
-        return conn
-      end
-
-      begin
-        ssl_ctx = @ssl_context || begin
-          ctx = OpenSSL::SSL::Context::Client.new
-          ctx.verify_mode = @verify_mode
-          ctx
-        end
-        ssl_ctx.alpn_protocols = ["h3"]
-
-        endpoint = QUIC::Endpoint.new(host: "0.0.0.0", port: 0)
-        endpoint.start
-
-        config = QUIC::Config.new(
-          role: QUIC::Session::Role::Client,
-          datagram_enabled: true,
-          max_datagram_frame_size: 1200_u64
-        )
-
-        remote = Socket::IPAddress.new(@host, @port)
-        quic_session = QUIC::Session.new(
-          endpoint: endpoint,
-          remote_address: remote,
-          config: config,
-          ssl_context: ssl_ctx,
-          timeout: @timeout,
-          auto_start_transport: true
-        )
-
-        client_settings = SettingsFrame::Settings.new
-        client_settings.qpack_max_table_capacity = 4096_u64
-        client_settings.max_field_section_size = 16384_u64
-        client_settings.qpack_blocked_streams = 100_u64
-        client_settings.enable_connect_protocol = true
-        client_settings.h3_datagram = true
-        client_settings.enable_webtransport = true
-        client_settings.webtransport_max_sessions = 10_u64
-
-        conn = Connection.new(quic_session, Connection::Role::Client, settings: client_settings)
-        @endpoint = endpoint
-        @quic_session = quic_session
-        @connection = conn
-
-        quic_session.on_datagram = ->(data : Bytes) {
-          conn.handle_datagram(data)
-          nil
-        }
-        quic_session.handler = QUIC::SessionHandler.new(->(quic_ctx : QUIC::Context) {
-          conn.handle_stream(quic_ctx.stream)
-          nil
-        })
-        quic_session.wait_for_handshake
-        conn.start_streams!
-        conn
-      rescue ex
-        @quic_session.try(&.close)
-        @endpoint.try(&.close)
-        @quic_session = nil
-        @endpoint = nil
-        @connection = nil
-        raise HTTP3::Exception.new(HTTP3::Error::INTERNAL_ERROR, "Failed to establish connection: #{ex.message}")
-      end
-    end
-
-    # Closes the HTTP/3 connection, underlying QUIC session, and local UDP endpoint.
-    #
-    # ```
-    # client.close
-    # ```
+    # Closes the connection. Requests in progress fail, and whoever waits for them
+    # wakes up. The client can be used again after that.
     def close : Nil
-      @connection.try(&.close)
-      @quic_session.try(&.close)
-      @endpoint.try(&.close)
-      @connection = nil
-      @quic_session = nil
-      @endpoint = nil
+      @connector.close
+    end
+
+    # Executes a request, and returns the response with its body.
+    #
+    # Raises an `IO::Error` if there is no response, or only part of one: see
+    # `Error`.
+    def exec(request : HTTP::Request) : HTTP::Client::Response
+      exec(request) do |response|
+        response.consume_body_io
+        response
+      end
+    end
+
+    # Executes a request, and passes the response to the block. Its body can be
+    # read while it arrives, with `HTTP::Client::Response#body_io`. What the block
+    # does not read is not transferred.
+    def exec(request : HTTP::Request, &)
+      around_exec(request) do
+        perform(request) { |response| yield response }
+      end
+    end
+
+    private def perform(request, &)
+      decompress = @compress && !request.headers.has_key?("Accept-Encoding")
+      request.headers["Accept-Encoding"] = "gzip, deflate" if decompress
+      request.headers["Host"] ||= host_header
+      request.headers["User-Agent"] ||= "Crystal"
+      @before_request.try &.each &.call(request)
+
+      exchange = start(request, decompress)
+      begin
+        result = yield exchange.response
+        exchange.finish
+        result
+      ensure
+        exchange.close
+      end
+    end
+
+    # Sends the request, and waits for the beginning of the response.
+    private def start(request, decompress) : Exchange
+      body = RequestBody.new(request)
+      attempt = 0
+      loop do
+        attempt += 1
+        connection = self.connection
+        exchange = Exchange.new(connection, request, body, decompress, @read_timeout, @write_timeout)
+        begin
+          exchange.start
+          return exchange
+        rescue error : IO::Error
+          exchange.close
+          raise error unless attempt < MAX_ATTEMPTS && exchange.repeatable?(error) && body.rewind
+          Log.debug(exception: error) { "Trying again: #{request.method} #{request.resource}" }
+        rescue error
+          exchange.close
+          raise error
+        end
+      end
     end
   end
 end
+
+require "./client/*"

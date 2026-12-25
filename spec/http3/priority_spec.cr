@@ -1,97 +1,45 @@
 require "../spec_helper"
 
+private def parse(value, default = HTTP3::Priority.new)
+  priority = HTTP3::Priority.parse(value, default)
+  {priority.urgency, priority.incremental?}
+end
+
 describe HTTP3::Priority do
-  describe ".new" do
-    it "creates default priority" do
-      priority = HTTP3::Priority.new
-      priority.urgency.should eq(3_u8)
-      priority.incremental.should be_false
-    end
-
-    it "creates priority with custom values" do
-      priority = HTTP3::Priority.new(urgency: 5_u8, incremental: true)
-      priority.urgency.should eq(5_u8)
-      priority.incremental.should be_true
-    end
-
-    it "rejects urgency > 7" do
-      expect_raises(ArgumentError, /Urgency must be between 0 and 7/) do
-        HTTP3::Priority.new(urgency: 8_u8)
-      end
-    end
+  it "parses the Priority header" do
+    parse("").should eq({3, false})
+    parse("u=0").should eq({0, false})
+    parse("i").should eq({3, true})
+    parse("u=7,i").should eq({7, true})
+    parse("  i=?1 , u=5").should eq({5, true})
+    parse("u=1;x=2, i;y").should eq({1, true})
+    parse("u=1, u=2, i, i=?0").should eq({2, false})
   end
 
-  describe ".parse" do
-    it "parses urgency only" do
-      priority = HTTP3::Priority.parse("u=0")
-      priority.urgency.should eq(0_u8)
-      priority.incremental.should be_false
-    end
-
-    it "parses urgency and incremental" do
-      priority = HTTP3::Priority.parse("u=5, i")
-      priority.urgency.should eq(5_u8)
-      priority.incremental.should be_true
-    end
-
-    it "parses urgency and incremental with structured syntax" do
-      priority = HTTP3::Priority.parse("u=2, i=?1")
-      priority.urgency.should eq(2_u8)
-      priority.incremental.should be_true
-    end
-
-    it "parses incremental only" do
-      priority = HTTP3::Priority.parse("i")
-      priority.urgency.should eq(3_u8) # default
-      priority.incremental.should be_true
-    end
-
-    it "parses with whitespace" do
-      priority = HTTP3::Priority.parse("u=7 , i")
-      priority.urgency.should eq(7_u8)
-      priority.incremental.should be_true
-    end
-
-    it "rejects urgency > 7" do
-      expect_raises(ArgumentError, /Urgency must be between 0 and 7/) do
-        HTTP3::Priority.parse("u=8")
-      end
-    end
-
-    it "ignores unknown parameters" do
-      priority = HTTP3::Priority.parse("u=1, unknown=value, i")
-      priority.urgency.should eq(1_u8)
-      priority.incremental.should be_true
-    end
+  it "ignores what it does not understand" do
+    parse("u=8, i=1").should eq({3, false})
+    parse("u=-1").should eq({3, false})
+    parse("u=1.5").should eq({3, false})
+    parse("u, a=b, \u{1}, u=4").should eq({4, false})
+    parse("U=1, I").should eq({3, false})
   end
 
-  describe "#to_s" do
-    it "formats urgency only" do
-      priority = HTTP3::Priority.new(urgency: 0_u8)
-      priority.to_s.should eq("u=0")
-    end
-
-    it "formats urgency and incremental" do
-      priority = HTTP3::Priority.new(urgency: 5_u8, incremental: true)
-      priority.to_s.should eq("u=5, i")
-    end
-
-    it "formats default priority" do
-      priority = HTTP3::Priority.new
-      priority.to_s.should eq("u=3")
-    end
+  it "takes what is missing from the default" do
+    default = HTTP3::Priority.new(5, incremental: true)
+    parse("", default).should eq({5, true})
+    parse("u=1", default).should eq({1, true})
+    parse("i=?0", default).should eq({5, false})
   end
 
-  describe "round-trip" do
-    it "parses and formats correctly" do
-      original = "u=2, i"
-      priority = HTTP3::Priority.parse(original)
-      priority.to_s.should eq(original)
-    end
+  it "is written without defaults" do
+    HTTP3::Priority.new.to_s.should eq ""
+    HTTP3::Priority.new(0).to_s.should eq "u=0"
+    HTTP3::Priority.new(incremental: true).to_s.should eq "i"
+    HTTP3::Priority.new(6, incremental: true).to_s.should eq "u=6, i"
+  end
 
-    it "normalizes format" do
-      priority = HTTP3::Priority.parse("u=7 ,  i=?1")
-      priority.to_s.should eq("u=7, i")
-    end
+  it "has an urgency from 0 to 7" do
+    expect_raises(ArgumentError) { HTTP3::Priority.new(8) }
+    expect_raises(ArgumentError) { HTTP3::Priority.new(-1) }
   end
 end

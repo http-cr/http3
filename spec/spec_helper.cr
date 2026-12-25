@@ -1,17 +1,30 @@
 require "spec"
-require "./support/mock_quic"
-
-# Require http3 after mock is loaded
+require "digest/sha256"
+require "http/server"
+require "log/spec"
+require "wait_group"
 require "../src/http3"
-require "../src/http3/server" # For HTTP::Server extensions
+require "./support/*"
 
-# Make MockQUIC classes implement HTTP3 protocols
-module MockQUIC
-  class Session
-    include HTTP3::SessionProtocol
-  end
+# Failures that a spec provokes are not worth reading.
+Log.setup(:none)
 
-  class Stream
-    include HTTP3::StreamProtocol
+# Specs also have to pass when everything runs in parallel.
+if threads = ENV["SPEC_THREADS"]?.try(&.to_i)
+  Fiber::ExecutionContext.default.as(Fiber::ExecutionContext::Parallel).resize(threads)
+end
+
+# An example that waits for something that never happens fails instead of hanging.
+Spec.around_each do |example|
+  finished = Channel(Nil).new
+  spawn(name: "Watchdog") do
+    select
+    when finished.receive?
+    when timeout(2.minutes)
+      abort "\n#{example.example.file}:#{example.example.line} does not end: #{example.example.description}"
+    end
   end
+  example.run
+ensure
+  finished.try(&.close)
 end

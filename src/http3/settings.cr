@@ -1,181 +1,105 @@
 module HTTP3
-  class SettingsFrame
-    # Typed representation of decoded HTTP/3 connection settings.
+  # What a side of a connection announces about itself (RFC 9114 section 7.2.4),
+  # including settings that this shard does not know.
+  #
+  # ```
+  # settings = HTTP3::Settings.new({0x2b603742_u64 => 1_u64})
+  # settings[0x2b603742]?           # => 1
+  # settings.max_field_section_size # => nil
+  # ```
+  class Settings
+    include Enumerable({UInt64, UInt64})
+
+    QPACK_MAX_TABLE_CAPACITY = 0x01_u64
+    MAX_FIELD_SECTION_SIZE   = 0x06_u64
+    QPACK_BLOCKED_STREAMS    = 0x07_u64
+    ENABLE_CONNECT_PROTOCOL  = 0x08_u64
+    H3_DATAGRAM              = 0x33_u64
+
+    # Settings of HTTP/2 that must not be used.
+    private FORBIDDEN = {0x00_u64, 0x02_u64, 0x03_u64, 0x04_u64, 0x05_u64}
+
+    # :nodoc:
+    MAX_SIZE = 16_384
+
+    @values : Hash(UInt64, UInt64)
+
+    def initialize(values : Hash(UInt64, UInt64) = {} of UInt64 => UInt64)
+      @values = values.dup
+    end
+
+    # Parses the payload of a SETTINGS frame. Raises `ConnectionError` if it is
+    # invalid.
     #
-    # ```
-    # settings = HTTP3::SettingsFrame::Settings.new(
-    #   qpack_max_table_capacity: 4096_u64,
-    #   enable_connect_protocol: true,
-    #   h3_datagram: true
-    # )
-    # settings.qpack_max_table_capacity # => 4096_u64
-    # ```
-    class Settings
-      # Maximum QPACK dynamic table capacity in bytes (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`).
-      #
-      # ```
-      # settings = HTTP3::SettingsFrame::Settings.new(qpack_max_table_capacity: 4096_u64)
-      # settings.qpack_max_table_capacity # => 4096_u64
-      # ```
-      property qpack_max_table_capacity : UInt64
+    # :nodoc:
+    def self.parse(payload : Bytes) : Settings
+      io = IO::Memory.new(payload, writable: false)
+      values = {} of UInt64 => UInt64
+      begin
+        while id = Varint.read?(io)
+          value = Varint.read(io)
+          raise ConnectionError.new(ErrorCode::SettingsError, "Setting 0x#{id.to_s(16)} is of HTTP/2") if FORBIDDEN.includes?(id)
+          raise ConnectionError.new(ErrorCode::SettingsError, "Setting 0x#{id.to_s(16)} is given twice") if values.has_key?(id)
+          values[id] = value
+        end
+      rescue error : IO::EOFError
+        raise ConnectionError.new(ErrorCode::FrameError, "Truncated SETTINGS frame", cause: error)
+      end
+      {ENABLE_CONNECT_PROTOCOL, H3_DATAGRAM}.each do |flag|
+        value = values[flag]? || 0_u64
+        raise ConnectionError.new(ErrorCode::SettingsError, "Setting 0x#{flag.to_s(16)} is #{value}") if value > 1
+      end
+      new(values)
+    end
 
-      # Maximum size of an HTTP field section in bytes (`SETTINGS_MAX_FIELD_SECTION_SIZE`).
-      # `0` indicates no explicit limit.
-      #
-      # ```
-      # settings = HTTP3::SettingsFrame::Settings.new(max_field_section_size: 16_384_u64)
-      # settings.max_field_section_size # => 16_384_u64
-      # ```
-      property max_field_section_size : UInt64
-
-      # Maximum number of streams that may be blocked waiting on QPACK updates (`SETTINGS_QPACK_BLOCKED_STREAMS`).
-      #
-      # ```
-      # settings = HTTP3::SettingsFrame::Settings.new(qpack_blocked_streams: 100_u64)
-      # settings.qpack_blocked_streams # => 100_u64
-      # ```
-      property qpack_blocked_streams : UInt64
-
-      # Whether Extended CONNECT (RFC 9220) is enabled (`SETTINGS_ENABLE_CONNECT_PROTOCOL`).
-      #
-      # ```
-      # settings = HTTP3::SettingsFrame::Settings.new(enable_connect_protocol: true)
-      # settings.enable_connect_protocol # => true
-      # ```
-      # ameba:disable Naming/QueryBoolMethods
-      property enable_connect_protocol : Bool
-
-      # Whether HTTP/3 Datagrams (RFC 9297) are enabled (`SETTINGS_H3_DATAGRAM`).
-      #
-      # ```
-      # settings = HTTP3::SettingsFrame::Settings.new(h3_datagram: true)
-      # settings.h3_datagram # => true
-      # ```
-      # ameba:disable Naming/QueryBoolMethods
-      property h3_datagram : Bool
-
-      # Whether WebTransport over HTTP/3 is enabled (`SETTINGS_ENABLE_WEBTRANSPORT`).
-      #
-      # ```
-      # settings = HTTP3::SettingsFrame::Settings.new(enable_webtransport: true)
-      # settings.enable_webtransport # => true
-      # ```
-      # ameba:disable Naming/QueryBoolMethods
-      property enable_webtransport : Bool
-
-      # Maximum number of concurrent WebTransport sessions (`SETTINGS_WEBTRANSPORT_MAX_SESSIONS`).
-      #
-      # ```
-      # settings = HTTP3::SettingsFrame::Settings.new(webtransport_max_sessions: 4_u64)
-      # settings.webtransport_max_sessions # => 4_u64
-      # ```
-      property webtransport_max_sessions : UInt64
-
-      # Creates a new `Settings` instance with optional overrides for each HTTP/3 setting.
-      #
-      # ```
-      # settings = HTTP3::SettingsFrame::Settings.new(h3_datagram: true)
-      # settings.h3_datagram # => true
-      # ```
-      def initialize(
-        @qpack_max_table_capacity : UInt64 = 0_u64,
-        @max_field_section_size : UInt64 = 0_u64,
-        @qpack_blocked_streams : UInt64 = 0_u64,
-        @enable_connect_protocol : Bool = false,
-        @h3_datagram : Bool = false,
-        @enable_webtransport : Bool = false,
-        @webtransport_max_sessions : UInt64 = 0_u64,
-      )
+    # :nodoc:
+    def to_io(io : IO) : Nil
+      @values.each do |id, value|
+        Varint.write(io, id)
+        Varint.write(io, value)
       end
     end
 
-    # Converts this `SettingsFrame`'s key-value pairs into a typed `Settings` object.
-    #
-    # ```
-    # frame = HTTP3::SettingsFrame.new
-    # frame.h3_datagram = true
-    # frame.as_settings.h3_datagram # => true
-    # ```
-    def as_settings : Settings
-      Settings.new(
-        qpack_max_table_capacity: self[Identifier::QPACK_MAX_TABLE_CAPACITY] || 0_u64,
-        max_field_section_size: self[Identifier::MAX_FIELD_SECTION_SIZE] || 0_u64,
-        qpack_blocked_streams: self[Identifier::QPACK_BLOCKED_STREAMS] || 0_u64,
-        enable_connect_protocol: (self[Identifier::ENABLE_CONNECT_PROTOCOL] || 0_u64) == 1_u64,
-        h3_datagram: (self[Identifier::H3_DATAGRAM] || 0_u64) == 1_u64,
-        enable_webtransport: (self[Identifier::ENABLE_WEBTRANSPORT] || 0_u64) == 1_u64,
-        webtransport_max_sessions: self[Identifier::WEBTRANSPORT_MAX_SESSIONS] || 0_u64
-      )
+    # The value of the setting *id*, or nil if it was not given.
+    def []?(id : Int) : UInt64?
+      @values[id.to_u64]?
     end
 
-    # Sets `SETTINGS_QPACK_MAX_TABLE_CAPACITY` on this frame.
-    #
-    # ```
-    # frame = HTTP3::SettingsFrame.new
-    # frame.qpack_max_table_capacity = 4096_u64
-    # ```
-    def qpack_max_table_capacity=(value : UInt64)
-      self[Identifier::QPACK_MAX_TABLE_CAPACITY] = value
+    # Yields each setting and its value.
+    def each(& : {UInt64, UInt64} ->) : Nil
+      @values.each { |id, value| yield({id, value}) }
     end
 
-    # Sets `SETTINGS_MAX_FIELD_SECTION_SIZE` on this frame.
-    #
-    # ```
-    # frame = HTTP3::SettingsFrame.new
-    # frame.max_field_section_size = 16_384_u64
-    # ```
-    def max_field_section_size=(value : UInt64)
-      self[Identifier::MAX_FIELD_SECTION_SIZE] = value
+    def qpack_max_table_capacity : UInt64
+      @values[QPACK_MAX_TABLE_CAPACITY]? || 0_u64
     end
 
-    # Sets `SETTINGS_QPACK_BLOCKED_STREAMS` on this frame.
-    #
-    # ```
-    # frame = HTTP3::SettingsFrame.new
-    # frame.qpack_blocked_streams = 100_u64
-    # ```
-    def qpack_blocked_streams=(value : UInt64)
-      self[Identifier::QPACK_BLOCKED_STREAMS] = value
+    def qpack_blocked_streams : UInt64
+      @values[QPACK_BLOCKED_STREAMS]? || 0_u64
     end
 
-    # Enables or disables `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`1` or `0`).
-    #
-    # ```
-    # frame = HTTP3::SettingsFrame.new
-    # frame.enable_connect_protocol = true
-    # ```
-    def enable_connect_protocol=(value : Bool)
-      self[Identifier::ENABLE_CONNECT_PROTOCOL] = value ? 1_u64 : 0_u64
+    # The largest headers that this side accepts, as counted by RFC 9114 section
+    # 4.2.2. Nil if there is no limit.
+    def max_field_section_size : UInt64?
+      @values[MAX_FIELD_SECTION_SIZE]?
     end
 
-    # Enables or disables `SETTINGS_H3_DATAGRAM` (`1` or `0`).
-    #
-    # ```
-    # frame = HTTP3::SettingsFrame.new
-    # frame.h3_datagram = true
-    # ```
-    def h3_datagram=(value : Bool)
-      self[Identifier::H3_DATAGRAM] = value ? 1_u64 : 0_u64
+    # Whether a server supports extended CONNECT (RFC 9220).
+    def connect_protocol? : Bool
+      @values[ENABLE_CONNECT_PROTOCOL]? == 1
     end
 
-    # Enables or disables `SETTINGS_ENABLE_WEBTRANSPORT` (`1` or `0`).
-    #
-    # ```
-    # frame = HTTP3::SettingsFrame.new
-    # frame.enable_webtransport = true
-    # ```
-    def enable_webtransport=(value : Bool)
-      self[Identifier::ENABLE_WEBTRANSPORT] = value ? 1_u64 : 0_u64
+    # Whether this side supports HTTP datagrams (RFC 9297).
+    def datagrams? : Bool
+      @values[H3_DATAGRAM]? == 1
     end
 
-    # Sets `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` on this frame.
-    #
-    # ```
-    # frame = HTTP3::SettingsFrame.new
-    # frame.webtransport_max_sessions = 4_u64
-    # ```
-    def webtransport_max_sessions=(value : UInt64)
-      self[Identifier::WEBTRANSPORT_MAX_SESSIONS] = value
+    def_equals_and_hash @values
+
+    def inspect(io : IO) : Nil
+      io << "#<HTTP3::Settings "
+      @values.join(io, ", ") { |(id, value), _| io << "0x" << id.to_s(16) << '=' << value }
+      io << '>'
     end
   end
 end

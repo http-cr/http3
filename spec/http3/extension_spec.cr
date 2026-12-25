@@ -1,0 +1,318 @@
+require "../spec_helper"
+
+private NOTHING = handler { }
+
+# Has no use for any stream.
+private class Picky < HTTP3::Extension
+  def settings : Hash(UInt64, UInt64)
+    {Toy::VERSION => 4_u64}
+  end
+
+  def frame_types : Enumerable(UInt64)
+    {Toy::FRAME_TYPE}
+  end
+
+  def attach(connection : HTTP3::Connection) : HTTP3::Extension::Handler
+    Handler.new
+  end
+
+  class Handler < HTTP3::Extension::Handler
+    def accept_stream(type : UInt64, stream : QUIC::Stream) : Nil
+      case stream.read_char
+      when '1' then raise HTTP3::StreamError.new(0x1234_u64, "Not this one")
+      when '2' then raise "Oops"
+      else          raise HTTP3::ConnectionError.new(0x4321_u64, "Not at all")
+      end
+    end
+  end
+end
+
+# Runs the block with a connection between extensions of both sides.
+private def with_toys(server_toy = Toy.new, client_toy = Toy.new, handler = NOTHING, config = HTTP3::Config.new, &)
+  with_server(handler, config, extensions: {server_toy}) do |port, server|
+    client = new_client(port, extensions: {client_toy})
+    begin
+      yield client, server
+    ensure
+      client.close
+    end
+  end
+end
+
+private def connect(client, path = "/", headers = HTTP::Headers.new) : HTTP3::Tunnel
+  client.connection.connect("toy", authority: "localhost", path: path, headers: headers)
+end
+
+describe HTTP3::Extension do
+  it "announces settings, and learns those of the peer" do
+    with_toys do |client, server|
+      settings = client.connection.peer_settings
+      settings[Toy::VERSION]?.should eq 3
+      settings.datagrams?.should be_true
+      settings.connect_protocol?.should be_true
+      settings = server.connections[0].peer_settings
+      settings[Toy::VERSION]?.should eq 3
+      settings.datagrams?.should be_true
+      # Only servers have to say that.
+      settings.connect_protocol?.should be_false
+    end
+  end
+
+  it "does not tolerate contradictions" do
+    expect_raises(ArgumentError, "Conflicting values for setting 0x7a7a") do
+      HTTP3::Server.new(Fixtures.server_context, NOTHING, extensions: {Toy.new, Picky.new})
+    end
+  end
+
+  it "takes over streams of CONNECT requests" do
+    server_toy = Toy.new
+    with_toys(server_toy) do |client|
+      tunnel = connect(client, "/chat?room=1", headers: HTTP::Headers{"X-A" => "b"})
+      response = tunnel.wait_accepted
+      response.status.should eq HTTP::Status::OK
+      response.headers["x-path"].should eq "/chat?room=1"
+      tunnel << "Hello"
+      tunnel.read_string(5).should eq "Hello"
+      data = random_bytes(1_000_000)
+      sent = in_fiber { tunnel.write(data) }
+      received = Bytes.new(data.size)
+      tunnel.read_fully(received)
+      received.should eq data
+      receive(sent).should be_nil
+      # Requests go on as usual.
+      client.get("/").status_code.should eq 200
+      tunnel.close_write
+      tunnel.gets_to_end.should eq ""
+      tunnel.close
+      tunnel.closed?.should be_true
+      expect_raises(IO::Error, "Closed stream") { tunnel << "x" }
+      # So that nothing is left when it is over.
+      receive(server_toy.tunnels).id.should eq tunnel.id
+    end
+  end
+
+  it "wraps the data of tunnels into DATA frames" do
+    toy = Toy.new
+    with_server(NOTHING, extensions: {toy}) do |port|
+      RawClient.open(port) do |client|
+        connect = [{":method", "CONNECT"}, {":protocol", "toy"}, {":scheme", "https"}, {":authority", "localhost"}, {":path", "/"}]
+        content = Raw.join(Raw.headers(connect), Raw.data("ab"), Raw.frame(0x21, "grease"), Raw.data("cd"))
+        message = client.request(content)
+        message.status.should eq "200"
+        message.body.should eq "abcd"
+        # There are no trailers in tunnels.
+        client.send(Raw.join(Raw.headers(connect), Raw.data("ab"), Raw.headers([{"a", "b"}])))
+        client.close_code.should eq HTTP3::ErrorCode::FrameUnexpected.value
+      end
+    end
+  end
+
+  it "refuses requests" do
+    refuse = ->(request : HTTP3::ConnectRequest, _toy : Toy) do
+      case request.head.path
+      when "/raise"  then raise "Oops"
+      when "/reset"  then raise HTTP3::StreamError.new(0x1234_u64, "Go away")
+      when "/ignore" then nil
+      when "/twice"
+        request.refuse(:forbidden)
+        expect_raises(HTTP3::Error, "answered already") { request.accept }
+      else request.refuse(:forbidden, HTTP::Headers{"X-Why" => "no"}, "Not you")
+      end
+      nil
+    end
+    with_toys(Toy.new(respond: refuse)) do |client|
+      tunnel = connect(client)
+      error = expect_raises(HTTP3::TunnelRefusedError) { tunnel.wait_accepted }
+      error.response.status.should eq HTTP::Status::FORBIDDEN
+      error.response.headers["x-why"].should eq "no"
+      expect_raises(HTTP3::TunnelRefusedError) { tunnel.read_byte }
+      tunnel.close
+
+      connect(client, "/twice").tap { |other| expect_raises(HTTP3::TunnelRefusedError) { other.wait_accepted } }.close
+      connect(client, "/ignore").tap do |other|
+        expect_raises(HTTP3::TunnelRefusedError) { other.wait_accepted }.response.status.should eq HTTP::Status::NOT_IMPLEMENTED
+      end.close
+      connect(client, "/raise").tap do |other|
+        expect_raises(QUIC::StreamReset) { other.wait_accepted }.code.should eq HTTP3::ErrorCode::InternalError.value
+      end.close
+      connect(client, "/reset").tap do |other|
+        expect_raises(QUIC::StreamReset) { other.wait_accepted }.code.should eq 0x1234
+      end.close
+      client.get("/").status_code.should eq 200
+    end
+  end
+
+  it "answers requests for unknown protocols, and only if it can be asked" do
+    with_toys do |client|
+      tunnel = client.connection.connect("websocket", authority: "localhost", path: "/")
+      expect_raises(HTTP3::TunnelRefusedError) { tunnel.wait_accepted }.response.status.should eq HTTP::Status::NOT_IMPLEMENTED
+      tunnel.close
+    end
+    with_client(NOTHING) do |client|
+      expect_raises(HTTP3::Error, "does not support") { client.connection.connect("toy", authority: "localhost", path: "/") }
+    end
+  end
+
+  it "tells both sides how a tunnel ends" do
+    server_toy = Toy.new(respond: ->(request : HTTP3::ConnectRequest, toy : Toy) do
+      tunnel = request.accept
+      toy.tunnels.send(tunnel)
+      tunnel.wait_closed
+    end)
+    with_toys(server_toy) do |client|
+      tunnel = connect(client)
+      other = receive(server_toy.tunnels)
+      tunnel.wait_accepted
+      # Only one direction at a time.
+      other.reset(0x11)
+      expect_raises(QUIC::StreamReset) { tunnel.read_byte }.code.should eq 0x11
+      tunnel.reset(0x22)
+      tunnel.close
+
+      tunnel = connect(client)
+      other = receive(server_toy.tunnels)
+      tunnel.wait_accepted
+      other.stop_sending(0x33)
+      error = expect_raises(QUIC::StopSending) { loop { tunnel << "x"; sleep 1.millisecond } }
+      error.code.should eq 0x33
+      tunnel.close
+    end
+  end
+
+  it "passes datagrams to the tunnel they are for" do
+    server_toy = Toy.new
+    with_toys(server_toy) do |client|
+      tunnels = Array.new(3) { connect(client).tap(&.wait_accepted) }
+      size = tunnels[0].max_datagram_size.should_not be_nil
+      tunnels.each_with_index do |tunnel, index|
+        tunnel.send_datagram("for #{index}".to_slice)
+        tunnel.send_datagram?(Bytes.new(size, index.to_u8)).should be_true
+      end
+      tunnels.each_with_index do |tunnel, index|
+        tunnel.receive_datagram(LIMIT).should eq "for #{index}".to_slice
+        tunnel.receive_datagram(LIMIT).should eq Bytes.new(size, index.to_u8)
+      end
+      expect_raises(QUIC::DatagramError) { tunnels[0].send_datagram(Bytes.new(size + 1)) }
+      expect_raises(IO::TimeoutError) { tunnels[0].receive_datagram(1.millisecond) }
+      waiting = in_fiber { tunnels[1].receive_datagram }
+      Fiber.yield
+      tunnels[1].close
+      receive(waiting).should be_nil
+      tunnels.each(&.close)
+    end
+  end
+
+  it "keeps datagrams that arrive before the request" do
+    toy = Toy.new
+    with_server(NOTHING, extensions: {toy}) do |port|
+      config = QUIC::Config.new
+      config.datagrams = true
+      RawClient.open(port, control: Raw.settings({0x33 => 1}), config: config) do |client|
+        client.session.send_datagram(Raw.join(Raw.varint(0), "early".to_slice))
+        client.session.drain(LIMIT)
+        connect = [{":method", "CONNECT"}, {":protocol", "toy"}, {":scheme", "https"}, {":authority", "localhost"}, {":path", "/"}]
+        stream = client.send(Raw.headers(connect), fin: false)
+        client.session.receive_datagram(LIMIT).should eq Raw.join(Raw.varint(0), "early".to_slice)
+        stream.close
+        # One that is for nothing at all.
+        client.session.send_datagram(Bytes.empty)
+        client.close_code.should eq HTTP3::ErrorCode::DatagramError.value
+      end
+    end
+  end
+
+  it "does not have datagrams unless both sides want them" do
+    with_toys(client_toy: Toy.new(datagrams: false)) do |client|
+      tunnel = connect(client)
+      tunnel.wait_accepted
+      tunnel.max_datagram_size.should be_nil
+      expect_raises(QUIC::DatagramError) { tunnel.send_datagram("x".to_slice) }
+      expect_raises(QUIC::DatagramError) { tunnel.receive_datagram }
+      tunnel.close
+    end
+  end
+
+  it "gets streams of its types, from either side" do
+    server_toy, client_toy = Toy.new, Toy.new
+    with_toys(server_toy, client_toy) do |client, server|
+      tunnel = connect(client)
+      tunnel.wait_accepted
+      {
+        {client.connection, server_toy},
+        {server.connections[0], client_toy},
+      }.each do |connection, toy|
+        { {QUIC::StreamKind::Unidirectional, Toy::STREAM_TYPE}, {QUIC::StreamKind::Bidirectional, Toy::FRAME_TYPE} }.each do |kind, type|
+          stream = connection.open_stream(kind, type)
+          HTTP3::Varint.write(stream, tunnel.id)
+          stream << "raw"
+          stream.close_write
+          received_type, id, received = receive(toy.streams)
+          received_type.should eq type
+          id.should eq tunnel.id
+          received.gets_to_end.should eq "raw"
+          if kind.bidirectional?
+            received << "answer"
+            received.close
+            stream.gets_to_end.should eq "answer"
+          end
+          received.close
+          stream.close
+        end
+      end
+      tunnel.close
+      client.get("/").status_code.should eq 200
+    end
+  end
+
+  it "closes streams that its handler fails for, and the connection if it says so" do
+    with_server(NOTHING, extensions: {Picky.new}) do |port|
+      RawClient.open(port) do |client|
+        send = ->(content : String) { client.send(Raw.join(Raw.varint(Toy::FRAME_TYPE), content.to_slice), fin: false) }
+        Raw.reset_code(send.call("1")).should eq 0x1234
+        Raw.reset_code(send.call("2")).should eq HTTP3::ErrorCode::InternalError.value
+        client.request(Raw.get("/")).status.should eq "200"
+        send.call("3")
+        client.close_code.should eq 0x4321
+      end
+    end
+  end
+
+  it "learns that the connection goes away and is over" do
+    server_toy, client_toy = Toy.new, Toy.new
+    with_toys(server_toy, client_toy) do |client, server|
+      tunnel = connect(client)
+      tunnel.wait_accepted
+      closing = in_fiber { server.close(LIMIT) }
+      receive(server_toy.events).should eq "going away"
+      receive(client_toy.events).should eq "going away"
+      # It still works.
+      tunnel << "x"
+      tunnel.read_byte.should eq 'x'.ord
+      tunnel.close
+      receive(closing).should be_nil
+      receive(client_toy.events).should eq "closed #{HTTP3::ErrorCode::NoError.value}"
+      receive(server_toy.events).should eq "closed #{HTTP3::ErrorCode::NoError.value}"
+    end
+  end
+
+  it "finds the part of an extension that belongs to a connection" do
+    with_toys do |client, server|
+      connection = client.connection
+      connection.extension(Toy::Handler).connection.should be connection
+      client.get("/")
+      server.connections[0].extension(Toy::Handler).connection.should be server.connections[0]
+    end
+    with_client(NOTHING) do |client|
+      expect_raises(KeyError) { client.connection.extension(Toy::Handler) }
+    end
+  end
+
+  it "does not find frames of its types anywhere but at the beginning" do
+    with_server(handler(&.request.body.try(&.skip_to_end)), extensions: {Toy.new}) do |port|
+      RawClient.open(port) do |client|
+        client.send(Raw.join(Raw.post, Raw.frame(Toy::FRAME_TYPE.to_i, "x")))
+        client.close_code.should eq HTTP3::ErrorCode::FrameError.value
+      end
+    end
+  end
+end

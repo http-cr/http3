@@ -1,52 +1,74 @@
-require "./varint"
-require "./capsules/type"
-require "./capsules/base"
-require "./capsules/datagram_capsule"
-require "./capsules/web_transport_capsules"
-require "./capsules/unknown_capsule"
-
 module HTTP3
-  # HTTP Capsule Protocol (RFC 9297) and WebTransport Capsules (`draft-ietf-webtrans-http3`).
-  #
-  # Capsules are length-prefixed frames carried in the data stream of an
-  # Extended CONNECT request (such as HTTP/3 Datagrams over TCP/streams or
-  # WebTransport session control messages):
-  #
-  # - Capsule Type (varint)
-  # - Capsule Length (varint)
-  # - Capsule Value (variable-length bytes)
+  # A message of the capsule protocol (RFC 9297 section 3), which protocols that
+  # were started with extended CONNECT can speak on their `Tunnel`.
   #
   # ```
-  # capsule = HTTP3::Capsule::DatagramCapsule.new("ping".to_slice)
-  # wire = capsule.encode
-  # decoded = HTTP3::Capsule.decode(IO::Memory.new(wire))
-  # decoded.as(HTTP3::Capsule::DatagramCapsule).payload # => "ping".to_slice
+  # io = IO::Memory.new
+  # HTTP3::Capsule.new(0x2843, "bye".to_slice).to_io(io)
+  # io.rewind
+  # HTTP3::Capsule::Reader.new(io, types: {0x2843_u64}).each do |capsule|
+  #   String.new(capsule.value) # => "bye"
+  # end
   # ```
-  module Capsule
-    # Decodes the next capsule from `io`, returning a concrete `Base` subclass.
-    #
-    # Known capsule types (`DATAGRAM`, `CLOSE_WEBTRANSPORT_SESSION`,
-    # `DRAIN_WEBTRANSPORT_SESSION`) are returned as their typed subclasses;
-    # unrecognized types are returned as `UnknownCapsule` so callers can
-    # silently ignore them per RFC 9297.
-    #
-    # ```
-    # wire = HTTP3::Capsule::DrainWebTransportSessionCapsule.new.encode
-    # capsule = HTTP3::Capsule.decode(IO::Memory.new(wire))
-    # capsule.is_a?(HTTP3::Capsule::DrainWebTransportSessionCapsule) # => true
-    # ```
-    def self.decode(io : IO) : Base
-      capsule_type_value, capsule_length, payload_io = Base.decode_header(io)
+  struct Capsule
+    # The type of capsules that carry a datagram.
+    DATAGRAM = 0_u64
 
-      case capsule_type_value
-      when Type::DATAGRAM.value
-        DatagramCapsule.decode(payload_io, capsule_length)
-      when Type::CLOSE_WEBTRANSPORT_SESSION.value
-        CloseWebTransportSessionCapsule.decode(payload_io, capsule_length)
-      when Type::DRAIN_WEBTRANSPORT_SESSION.value
-        DrainWebTransportSessionCapsule.decode(payload_io, capsule_length)
-      else
-        UnknownCapsule.decode(capsule_type_value, payload_io, capsule_length)
+    getter type : UInt64
+    getter value : Bytes
+
+    def initialize(type : Int, @value : Bytes)
+      @type = type.to_u64
+    end
+
+    # Writes the capsule, at once.
+    def to_io(io : IO) : Nil
+      buffer = IO::Memory.new(@value.size + 16)
+      Varint.write(buffer, @type)
+      Varint.write(buffer, @value.size)
+      buffer.write(@value)
+      io.write(buffer.to_slice)
+    end
+
+    # Reads capsules, however they are split among frames and packets.
+    #
+    # Capsules of other than the given types are skipped, as the RFC demands,
+    # whatever their size.
+    #
+    # `#next` raises `StreamError` if there is only part of a capsule, or one of
+    # the given types has more than *max_size* bytes.
+    class Reader
+      include Iterator(Capsule)
+
+      def initialize(@io : IO, *, types : Enumerable(UInt64), @max_size : Int32 = 65_536)
+        @types = Set(UInt64).new
+        @types.concat(types)
+      end
+
+      # Waits for the next capsule. Stops at the end of the stream.
+      def next : Capsule | Stop
+        while type = Varint.read?(@io)
+          size = Varint.read(@io)
+          if @types.includes?(type)
+            raise StreamError.new(ErrorCode::ExcessiveLoad, "Capsule of #{size} bytes") if size > @max_size
+            value = Bytes.new(size)
+            @io.read_fully(value)
+            return Capsule.new(type, value)
+          end
+          skip(size)
+        end
+        stop
+      rescue error : IO::EOFError
+        raise StreamError.new(ErrorCode::MessageError, "Truncated capsule", cause: error)
+      end
+
+      private def skip(size : UInt64) : Nil
+        buffer = uninitialized UInt8[4096]
+        while size > 0
+          count = @io.read(buffer.to_slice[0, Math.min(size, buffer.size.to_u64)])
+          raise IO::EOFError.new if count == 0
+          size -= count
+        end
       end
     end
   end

@@ -1,77 +1,53 @@
-require "./http3/core_ext/http_headers"
-require "./http3/varint"
-require "./http3/error"
-require "./http3/frame"
-require "./http3/settings"
-require "./http3/priority"
-require "./http3/datagram"
-require "./http3/capsule"
-require "./http3/stream_protocol"
-require "./http3/header_validator"
-require "./http3/stream"
-require "./http3/scheduler"
-require "./http3/server_push"
-require "./http3/extended_connect"
-require "./http3/connection"
-require "./http3/client"
+require "http"
+require "log"
+require "qpack"
+require "quic"
+require "wait_group"
 
-# HTTP/3 (RFC 9114) implementation for Crystal over QUIC (RFC 9000).
+# HTTP/3 (RFC 9114) for Crystal.
 #
-# Provides both an HTTP/3 client (`HTTP3::Client`), an HTTP/3 server
-# (`HTTP3::Server`), and extensions to Crystal's standard `HTTP::Server`
-# (via `require "http3/server"`) for seamless dual-stack HTTP/1.1, HTTP/2,
-# and HTTP/3 support.
-#
-# ## Server Usage
-#
-# Require `"http3/server"` to add `HTTP::Server#bind_quic` to any standard
-# `HTTP::Server`:
+# `HTTP3::Server` runs the same handlers as `HTTP::Server`, and `HTTP3::Client`
+# is an `HTTP::Client`:
 #
 # ```
-# require "http3/server"
-#
-# server = HTTP::Server.new do |context|
-#   context.response.content_type = "text/plain"
-#   context.response.print "Hello from HTTP/#{context.request.version}!"
+# server = HTTP3::Server.new(OpenSSL::SSL::Context::Server.new) do |context|
+#   context.response.print "Hello #{context.request.path}"
 # end
-#
-# # Bind TCP for HTTP/1.1 and HTTP/2
-# server.bind_tcp("0.0.0.0", 8080)
-#
-# # Bind UDP for HTTP/3
-# server.bind_quic("0.0.0.0", 8080)
-#
+# server.bind("localhost", 443)
 # server.listen
 # ```
 #
-# ## Client Usage
-#
 # ```
-# require "http3"
-#
-# HTTP3::Client.new("example.com", 443) do |client|
-#   response = client.get("/")
-#   puts response.body
+# HTTP3::Client.new("localhost", 4433) do |client|
+#   client.get("/").body
 # end
 # ```
 #
-# ## Protocol Details
-#
-# HTTP/3 runs over QUIC (RFC 9000) instead of TCP, using UDP.
-# Key features include:
-# - 0-RTT connection establishment
-# - Stream multiplexing without head-of-line blocking
-# - Built-in encryption (TLS 1.3)
-# - QPACK header compression (RFC 9204)
-# - HTTP/3 Datagrams (RFC 9297), Extended CONNECT (RFC 9220), and WebTransport
-#
-# Clients discover HTTP/3 availability via the `Alt-Svc` header in HTTP/1.1
-# and HTTP/2 responses.
+# `HTTP3::Extension` is for protocols on top of HTTP/3, like WebTransport.
 module HTTP3
-  # The current version of the `http3` shard.
-  #
-  # ```
-  # HTTP3::VERSION # => "1.0.0"
-  # ```
-  VERSION = "1.0.1"
+  VERSION = {{ `shards version #{__DIR__}`.chomp.stringify }}
+
+  # The name of the protocol in TLS (ALPN).
+  ALPN = "h3"
+
+  Log = ::Log.for("http3")
 end
+
+require "./http3/error_code"
+require "./http3/errors/*"
+require "./http3/varint"
+require "./http3/capsule"
+require "./http3/priority"
+require "./http3/settings"
+require "./http3/config"
+require "./http3/wire/*"
+require "./http3/request_head"
+require "./http3/response_head"
+require "./http3/extension"
+require "./http3/connection"
+require "./http3/body"
+require "./http3/tunnel"
+require "./http3/connect_request"
+require "./http3/alt_svc_handler"
+require "./http3/server"
+require "./http3/client"

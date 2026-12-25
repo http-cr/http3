@@ -1,17 +1,12 @@
+/bin/
 /docs/
 /lib/
-/bin/
+/review/
+/.claude/
 /.shards/
 *.dwarf
-/shard.lock
-*.log
-*.key
-*.crt
-.claude/
 .DS_Store
-/h3spec_server
-/production_http3_server
-/tools/h3spec
-/tools/h3spec_server
-/tools/*.log
-/tools/*.txt
+__pycache__/
+
+# Applications lock their dependencies; libraries do not.
+/shard.lock

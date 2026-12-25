@@ -1,0 +1,225 @@
+module HTTP3
+  # A connection from the side of the server. See `Server#connections`, and
+  # `Extension`.
+  class ServerConnection < Connection
+    # An ID that is larger than those of all requests (RFC 9114 section 5.2).
+    private MAX_REQUEST_ID = Varint::MAX - 3
+
+    # How many priorities to keep for requests that have not arrived.
+    private MAX_EARLY_PRIORITIES = 128
+
+    # The first request that is not handled.
+    @next_id = 0_u64
+    # The first request that will not be handled, as the client was told.
+    @goaway_id : UInt64?
+    @requests = {} of UInt64 => MessageStream
+    @early_priorities = {} of UInt64 => Priority
+    @client_goaway_id : UInt64?
+    @max_push_id : UInt64?
+    @slots : Slots
+
+    # :nodoc:
+    def initialize(session, config, settings, @processor : Server::RequestProcessor)
+      super(session, config, settings)
+      @slots = Slots.new(config.max_concurrent_requests)
+    end
+
+    private def accept_bidirectional(stream) : Nil
+      id = stream.id.to_u64
+      accepted = @mutex.synchronize do
+        next false if (goaway_id = @goaway_id) && id >= goaway_id
+        @active += 1
+        @next_id = id + 4
+        true
+      end
+      return refuse(stream) unless accepted
+      datagrams = open_datagrams(id)
+      taken = @slots.take do
+        serve(stream, datagrams)
+      ensure
+        leave
+      end
+      unless taken
+        close_datagrams(id)
+        refuse(stream)
+        leave
+      end
+    end
+
+    # Clients may send the request again, whatever it is.
+    private def refuse(stream) : Nil
+      stream.reset(ErrorCode::RequestRejected.value)
+      stream.stop_sending(ErrorCode::RequestRejected.value)
+      cancel_decoding(stream.id.to_u64)
+      stream.close
+    end
+
+    private def serve(stream, datagrams) : Nil
+      id = stream.id.to_u64
+      reader = FrameReader.new(stream)
+      reader.deadline = deadline = Time.instant + @config.header_timeout
+      type = reader.type?
+      if type && (handler = frame_handler?(type))
+        close_datagrams(id)
+        stream.read_timeout = nil
+        return take_over(handler, type, stream)
+      end
+      message = MessageStream.new(self, stream, reader, type)
+      receive_request(message, datagrams, deadline)
+    rescue error
+      abandon(stream, error)
+    ensure
+      close_datagrams(id) if id
+      if message
+        message.close
+        @mutex.synchronize { @requests.delete(message.id) }
+      end
+    end
+
+    # Tells the client that there is no answer, unless it knows.
+    private def abandon(stream, error) : Nil
+      code = ErrorCode::InternalError
+      case error
+      when ConnectionError   then return fail(error)
+      when QUIC::StreamReset then code = ErrorCode::RequestCancelled
+      when IO::TimeoutError  then code = ErrorCode::RequestRejected
+      when IO::Error         then Log.debug(exception: error) { "Request of #{@session.remote_address} failed" }
+      else                        Log.error(exception: error) { "Request of #{@session.remote_address} failed" }
+      end
+      stream.reset(code.value)
+      stream.stop_sending(code.value)
+      stream.close
+    end
+
+    private def receive_request(message, datagrams, deadline) : Nil
+      @mutex.synchronize { @requests[message.id] = message }
+      begin
+        fields = message.read_head(deadline)
+        head = RequestHead.parse(fields, extended_connect: !@protocol_handlers.empty?)
+        # Raises if it is invalid.
+        head.content_length
+      rescue error : StreamError
+        message.abort(error.code)
+        raise error
+      rescue error : IO::TimeoutError
+        # The client may try again.
+        message.abort(ErrorCode::RequestRejected)
+        raise error
+      rescue QPACK::FieldSectionTooLargeError
+        message.write_head(ResponseHead.new(:request_header_fields_too_large).to_fields)
+        return message.finish
+      end
+      message.stream.write_timeout = @config.write_timeout
+      message.reader.timeout = @config.read_timeout
+      prioritize(message, head)
+      if protocol = head.protocol
+        connect(message, datagrams, head, protocol)
+      else
+        close_datagrams(message.id)
+        @processor.process(message, head)
+      end
+    end
+
+    # Starts another protocol.
+    private def connect(message, datagrams, head, protocol) : Nil
+      unless handler = @protocol_handlers[protocol]?
+        message.write_head(ResponseHead.new(:not_implemented).to_fields)
+        return message.finish
+      end
+      request = ConnectRequest.new(self, message, head, datagrams)
+      begin
+        handler.accept_connect(request)
+      rescue error
+        give_up(handler, message.stream, error)
+      else
+        request.finish
+      end
+    end
+
+    # Priorities (RFC 9218).
+
+    private def prioritize(message, head) : Nil
+      @mutex.synchronize do
+        message.header_priority = head.headers["priority"]?.try { |value| Priority.parse(value) } || Priority.new
+        @early_priorities.delete(message.id).try { |priority| message.updated_priority = priority }
+      end
+      message.stream.priority = message.client_priority.to_quic
+    end
+
+    private def receive_priority_update(type, reader) : Nil
+      io = IO::Memory.new(reader.payload(1024), writable: false)
+      id = begin
+        Varint.read(io)
+      rescue error : IO::EOFError
+        raise ConnectionError.new(ErrorCode::FrameError, "PRIORITY_UPDATE frame without ID", cause: error)
+      end
+      raise ConnectionError.new(ErrorCode::IdError, "PRIORITY_UPDATE for a push that was not promised") if type.priority_update_of_push?
+      raise ConnectionError.new(ErrorCode::IdError, "PRIORITY_UPDATE for something that is no request") unless id % 4 == 0
+      priority = Priority.parse(io.gets_to_end)
+      message = @mutex.synchronize do
+        if request = @requests[id]?
+          request.updated_priority = priority
+          request
+        elsif id >= @next_id || @active > @requests.size
+          # It may have been overtaken by this frame.
+          @early_priorities.shift if @early_priorities.size >= MAX_EARLY_PRIORITIES
+          @early_priorities[id] = priority
+          nil
+        end
+      end
+      message.stream.priority = priority.to_quic if message
+    end
+
+    # Going away.
+
+    private def receive_goaway(id) : Nil
+      # An ID of a push.
+      if (last = @client_goaway_id) && id > last
+        raise ConnectionError.new(ErrorCode::IdError, "The ID of GOAWAY increased")
+      end
+      @client_goaway_id = id
+    end
+
+    # :nodoc:
+    def shutdown(timeout : Time::Span) : Nil
+      deadline = Time.instant + timeout
+      if timeout.positive? && !closed?
+        @extensions.each { |handler| notify(handler, &.going_away) }
+        @mutex.synchronize { @ending = true }
+        # The client may be about to send requests. Lets those pass that it sends
+        # before it knows.
+        write_control(:goaway, MAX_REQUEST_ID)
+        round_trip = @session.stats.try(&.smoothed_rtt) || Time::Span::ZERO
+        sleep (round_trip * 1.5).clamp(1.millisecond, 1.second)
+        id = @mutex.synchronize { @goaway_id = @next_id }
+        write_control(:goaway, id)
+        wait_drained(left(deadline))
+      end
+      @session.close(ErrorCode::NoError.value, drain: Math.min(left(deadline), @config.quic.drain_timeout))
+    rescue QUIC::ConnectionError
+      # Over already.
+    end
+
+    private def left(deadline) : Time::Span
+      Math.max(deadline - Time.instant, Time::Span::ZERO)
+    end
+
+    # Pushes. This server has none, and need not say so: clients have to allow them,
+    # not to expect them.
+
+    private def receive_max_push_id(id) : Nil
+      if (last = @max_push_id) && id < last
+        raise ConnectionError.new(ErrorCode::IdError, "The maximum push ID decreased")
+      end
+      @max_push_id = id
+    end
+
+    private def receive_cancel_push(id) : Nil
+      raise ConnectionError.new(ErrorCode::IdError, "CANCEL_PUSH for a push that was not promised")
+    end
+
+    private def push_stream_error : ConnectionError
+      ConnectionError.new(ErrorCode::StreamCreationError, "Clients cannot push")
+    end
+  end
+end

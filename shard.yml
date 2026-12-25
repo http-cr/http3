@@ -1,18 +1,17 @@
 name: http3
-version: 1.0.1
-description: HTTP/3 (RFC 9114) server and client implementation for Crystal over QUIC
+version: 1.0.0
+
+description: |
+  HTTP/3 server and client that work like those of the standard library.
 
 authors:
   - Stephen Belanger <admin@stephenbelanger.com>
 
-crystal: '>= 1.17.1'
+crystal: '>= 1.22.0'
 
 license: MIT
 
 dependencies:
-  ngtcp2:
-    github: http-cr/ngtcp2
-    version: ~> 1.0.0
   qpack:
     github: http-cr/qpack
     version: ~> 1.0.0
