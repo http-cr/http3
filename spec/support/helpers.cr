@@ -97,6 +97,15 @@ def http3_fibers : Array(String)
   names
 end
 
+# Waits until none of them is left.
+def expect_no_fibers(file = __FILE__, line = __LINE__) : Nil
+  deadline = Time.instant + LIMIT
+  until (names = http3_fibers).empty?
+    fail("Still running: #{names.tally}", file, line) if Time.instant > deadline
+    sleep 2.milliseconds
+  end
+end
+
 # Data that is different at every position.
 def random_bytes(size : Int, seed = 1) : Bytes
   Random.new(seed).random_bytes(size)

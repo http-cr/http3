@@ -328,6 +328,6 @@ describe HTTP3::Client do
       eventually { http3_fibers.none?(&.starts_with?("HTTP3")) }
       server.connections.should be_empty
     end
-    eventually { http3_fibers.empty? }
+    expect_no_fibers
   end
 end

@@ -1,0 +1,200 @@
+require "../spec_helper"
+
+private alias Code = HTTP3::ErrorCode
+
+private def config(&) : HTTP3::Config
+  config = HTTP3::Config.new
+  yield config
+  config
+end
+
+private ECHO = handler do |context|
+  body = context.request.body
+  IO.copy(body, context.response) if body
+end
+
+describe "Limits of a server" do
+  describe "for the time a client takes" do
+    it "rejects requests whose headers do not arrive, and does not hold up others meanwhile" do
+      with_server(ECHO, config(&.header_timeout=(300.milliseconds))) do |port|
+        RawClient.open(port) do |client|
+          # Nothing yet, part of a frame, and one that trickles.
+          stalled = [Bytes.empty, Bytes[1, 0x20], Raw.get("/", {"a", "b" * 3000})[0, 50]].map { |content| client.send(content, fin: false) }
+          stalled[0].write_byte(1)
+          trickle = in_fiber do
+            loop do
+              stalled[2].write_byte('x'.ord.to_u8)
+              sleep 10.milliseconds
+            end
+          end
+          10.times { client.request(Raw.join(Raw.post, Raw.data("x"))).body.should eq "x" }
+          stalled.each { |stream| Raw.reset_code(stream).should eq Code::RequestRejected.value }
+          receive(trickle).should be_a QUIC::StopSending
+          client.request(Raw.get("/")).status.should eq "200"
+        end
+      end
+    end
+
+    it "gives handlers an error when a body does not arrive, and answers with status 408" do
+      error = Channel(Exception).new(1)
+      stubborn = handler do |context|
+        ECHO.call(context)
+      rescue exception
+        error.send(exception)
+        raise exception
+      end
+      with_server(stubborn, config(&.read_timeout=(50.milliseconds))) do |port|
+        RawClient.open(port) do |client|
+          stream = client.send(Raw.post({"content-length", "3"}), fin: false)
+          Raw.read(stream).status.should eq "408"
+          receive(error).should be_a IO::TimeoutError
+          client.request(Raw.get("/")).status.should eq "200"
+        end
+      end
+    end
+
+    it "gives up responses that are not read" do
+      error = Channel(Exception).new(1)
+      endless = handler do |context|
+        next if context.request.path == "/"
+        loop { context.response.write(Bytes.new(100_000)) }
+      rescue exception
+        error.send(exception)
+        raise exception
+      end
+      with_server(endless, config(&.write_timeout=(100.milliseconds))) do |port|
+        RawClient.open(port) do |client|
+          stream = client.send(Raw.get("/endless"))
+          receive(error).as(HTTP::Server::ClientError).cause.should be_a IO::TimeoutError
+          Raw.reset_code(stream).should eq Code::InternalError.value
+          client.request(Raw.get("/")).status.should eq "200"
+        end
+      end
+    end
+
+    it "closes connections that are not used" do
+      with_server(ECHO, config(&.idle_timeout=(100.milliseconds))) do |port|
+        RawClient.open(port) do |client|
+          client.request(Raw.get("/")).status.should eq "200"
+          client.close_code.should eq Code::NoError.value
+        end
+        # Even if there never was a request, or anything else.
+        RawClient.open(port, control: nil, &.close_code.should(eq(Code::NoError.value)))
+      end
+    end
+
+    it "does not close connections because of a request that takes long" do
+      with_client(handler { |context|
+        sleep 150.milliseconds
+        context.response << "done"
+      }, config(&.idle_timeout=(30.milliseconds))) do |client|
+        client.get("/").body.should eq "done"
+      end
+    end
+  end
+
+  describe "for the size of request bodies" do
+    it "refuses what is announced to be larger, with status 413" do
+      called = false
+      with_client(handler { |_| called = true }, config(&.max_request_body_size=(10_i64))) do |client|
+        client.post("/", body: "x" * 11).status_code.should eq 413
+        called.should be_false
+        client.post("/", body: "x" * 10).status_code.should eq 200
+      end
+    end
+
+    it "stops reading what is larger than allowed" do
+      size = handler { |context| context.response << context.request.body.try(&.getb_to_end.size) }
+      with_client(size, config(&.max_request_body_size=(100_000_i64))) do |client|
+        client.post("/", body: ProducerIO.new { Bytes.new(1000) }).status_code.should eq 413
+        remaining = 100
+        client.post("/", body: ProducerIO.new { (remaining -= 1) < 0 ? Bytes.empty : Bytes.new(1000) }).body.should eq "100000"
+      end
+    end
+
+    it "does not hold bodies in memory" do
+      release = Channel(Nil).new
+      with_server(handler { |_| release.receive? }) do |port, server|
+        RawClient.open(port) do |client|
+          stream = client.send(Raw.post, fin: false)
+          stream.write_timeout = 100.milliseconds
+          expect_raises(IO::TimeoutError) { loop { stream.write(Raw.data(Bytes.new(50_000))) } }
+          # What the client may keep for sending again is not at the server.
+          (server.config.quic.stream_window + client.session.config.send_buffer_size).should be < 2_000_000
+          release.close
+        end
+      end
+    end
+  end
+
+  describe "for the number of requests" do
+    it "runs as many handlers as allowed, lets as many wait, and rejects the rest" do
+      running = Atomic(Int32).new(0)
+      most = Atomic(Int32).new(0)
+      release = Channel(Nil).new
+      busy = handler do |_|
+        most.max(running.add(1) + 1)
+        release.receive?
+        running.sub(1)
+      end
+      with_server(busy, config(&.max_concurrent_requests=(3))) do |port|
+        RawClient.open(port) do |client|
+          streams = Array.new(10) { client.send(Raw.get("/")) }
+          rejected = streams[6..].map { |stream| Raw.reset_code(stream) }
+          rejected.uniq.should eq [Code::RequestRejected.value]
+          running.get.should eq 3
+          release.close
+          streams[0, 6].each { |stream| Raw.read(stream).status.should eq "200" }
+          most.get.should eq 3
+        end
+      end
+    end
+
+    it "does not let clients start any number of handlers by resetting requests" do
+      started = Atomic(Int32).new(0)
+      release = Channel(Nil).new
+      slow = handler do |context|
+        next if context.request.path == "/"
+        started.add(1)
+        release.receive?
+      end
+      with_server(slow, config(&.max_concurrent_requests=(10))) do |port|
+        RawClient.open(port) do |client|
+          1000.times do |index|
+            stream = client.session.open_stream(timeout: LIMIT)
+            stream.write(Raw.get("/slow"))
+            client.session.drain(LIMIT) if index < 20
+            stream.reset(Code::RequestCancelled.value)
+            stream.stop_sending(Code::RequestCancelled.value)
+            stream.close
+          end
+          client.session.drain(LIMIT)
+          started.get.should be <= 10
+          release.close
+          eventually { client.request(Raw.get("/")).status == "200" rescue false }
+        end
+      end
+    end
+  end
+
+  it "does not keep any number of priorities" do
+    with_server(ECHO) do |port|
+      RawClient.open(port) do |client|
+        5000.times { |index| client.control.write(Raw.frame(0xf0700, Raw.join(Raw.varint(4 * (index + 100)), "u=1".to_slice))) }
+        client.session.drain(LIMIT)
+        client.request(Raw.get("/")).status.should eq "200"
+      end
+    end
+  end
+
+  it "answers other clients while one is hostile" do
+    with_server(ECHO) do |port|
+      RawClient.open(port) do |hostile|
+        100.times { hostile.send(Bytes[1, 0x7f], fin: false) }
+        client = new_client(port)
+        20.times { client.post("/", body: "x").body.should eq "x" }
+        client.close
+      end
+    end
+  end
+end

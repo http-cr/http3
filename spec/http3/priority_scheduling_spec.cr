@@ -1,0 +1,92 @@
+require "../spec_helper"
+
+private SIZE = 3_000_000
+
+# Requests "/low" and "/high", both of which wait until the block returns. Then
+# returns how much of the first has arrived when the second is complete.
+private def overtaken(low = Raw.get("/low"), high = Raw.get("/high"), handler = handler { }, & : RawClient ->) : Int32
+  arrived = Channel(Nil).new
+  release = Channel(Nil).new
+  both = handler do |context|
+    handler.call(context)
+    arrived.send(nil)
+    release.receive?
+    context.response.write(Bytes.new(SIZE))
+  end
+  with_server(both) do |port|
+    config = QUIC::Config.new
+    # Nothing but the server decides about the order.
+    config.stream_window = config.max_stream_window = SIZE + 100_000
+    config.connection_window = config.max_connection_window = SIZE * 2 + 200_000
+    RawClient.open(port, config: config) do |client|
+      streams = {low, high}.map { |content| client.send(content).tap { receive(arrived) } }
+      yield client
+      release.close
+      count = Atomic(Int32).new(0)
+      reading = in_fiber do
+        buffer = Bytes.new(65_536)
+        while (size = streams[0].read(buffer)) > 0
+          count.add(size)
+        end
+      end
+      Raw.read(streams[1]).body.bytesize.should eq SIZE
+      result = count.get
+      receive(reading).should be_nil
+      count.get.should be >= SIZE
+      return result
+    end
+  end
+  raise "BUG: unreachable"
+end
+
+private def prioritized(path, priority)
+  Raw.get(path, {"priority", priority})
+end
+
+describe "Priorities of responses" do
+  it "are those of the Priority header of the request" do
+    overtaken(prioritized("/low", "u=5"), prioritized("/high", "u=1")) { }.should be < SIZE // 3
+    overtaken(prioritized("/low", "u=1"), prioritized("/high", "u=5")) { }.should be > SIZE // 3 * 2
+  end
+
+  it "are shared evenly if both are incremental" do
+    overtaken(prioritized("/low", "i"), prioritized("/high", "i")) { }.should be_close(SIZE, SIZE // 3)
+  end
+
+  it "can be changed by PRIORITY_UPDATE frames" do
+    result = overtaken(prioritized("/low", "u=1"), prioritized("/high", "u=5")) do |client|
+      client.control.write(Raw.frame(0xf0700, "\x04u=0"))
+      client.session.drain(LIMIT)
+      # Meanwhile the server has looked at it.
+      sleep 20.milliseconds
+    end
+    result.should be < SIZE // 3
+  end
+
+  it "are kept if PRIORITY_UPDATE comes before the request" do
+    seen = Channel(Int32).new(1)
+    with_server(handler { |context| seen.send(context.request.as(HTTP3::Server::Request).priority.urgency) }) do |port|
+      RawClient.open(port) do |client|
+        client.control.write(Raw.frame(0xf0700, "\0u=6"))
+        client.session.drain(LIMIT)
+        sleep 20.milliseconds
+        client.request(Raw.get("/", {"priority", "u=2"}))
+        receive(seen).should eq 6
+        client.request(Raw.get("/", {"priority", "u=2"}))
+        receive(seen).should eq 2
+      end
+    end
+  end
+
+  it "can be changed by handlers" do
+    decide = handler do |context|
+      response = context.response.as(HTTP3::Server::Response)
+      if context.request.path == "/high"
+        response.priority = HTTP3::Priority.new(0)
+      else
+        response.headers["Priority"] = "u=7"
+      end
+    end
+    overtaken(handler: decide) { }.should be < SIZE // 3
+  end
+end
