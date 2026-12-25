@@ -69,13 +69,13 @@ module HTTP3
         fields = begin
           @message.read_head(deadline)
         rescue error : QPACK::FieldSectionTooLargeError
-          @message.abort(ErrorCode::ExcessiveLoad)
+          @message.cancel(ErrorCode::ExcessiveLoad)
           raise StreamError.new(ErrorCode::ExcessiveLoad, "Too many headers", cause: error)
         end
         response = begin
           ResponseHead.parse(fields)
         rescue error : StreamError
-          @message.abort(error.code)
+          @message.cancel(error.code)
           raise error
         end
         next if response.status.informational?
@@ -103,7 +103,7 @@ module HTTP3
     private def check_end : Nil
       return unless @message.trailers
       error = ConnectionError.new(ErrorCode::FrameUnexpected, "Headers in a tunnel")
-      @connection.fail(error)
+      @connection.close_with(error)
       raise error
     end
 

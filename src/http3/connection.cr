@@ -254,7 +254,7 @@ module HTTP3
     # Closes the connection because of *error*.
     #
     # :nodoc:
-    def fail(error : ConnectionError) : Nil
+    def close_with(error : ConnectionError) : Nil
       Log.debug(exception: error) { "Closing connection with #{@session.remote_address}" } unless closed?
       close(error.code, (error.message || "").byte_slice(0, 200).scrub)
     end
@@ -346,7 +346,7 @@ module HTTP3
       yield
     rescue error : IO::TimeoutError | QUIC::StopSending
       code = error.is_a?(QUIC::StopSending) ? ErrorCode::ClosedCriticalStream : ErrorCode::ExcessiveLoad
-      fail(ConnectionError.new(code, "The peer does not read a critical stream", cause: error))
+      close_with(ConnectionError.new(code, "The peer does not read a critical stream", cause: error))
     end
 
     protected def write_control(type : FrameType, value : UInt64) : Nil
@@ -373,7 +373,7 @@ module HTTP3
     protected def give_up(handler : Extension::Handler, stream : QUIC::Stream, error : Exception) : Nil
       code = ErrorCode::InternalError.value
       case error
-      when ConnectionError then return fail(error)
+      when ConnectionError then return close_with(error)
       when StreamError     then code = error.code
       when QUIC::Error     then Log.debug(exception: error) { "#{handler.class} gives up on a stream" }
       else                      Log.error(exception: error) { "Unhandled exception in #{handler.class}" }
@@ -416,7 +416,7 @@ module HTTP3
       when .control?       then critical(stream, :control) { receive_control(reader) }
       when .qpack_encoder? then critical(stream, :qpack_encoder) { receive_encoder_instructions(stream) }
       when .qpack_decoder? then critical(stream, :qpack_decoder) { receive_decoder_instructions(stream) }
-      when .push?          then fail(push_stream_error)
+      when .push?          then close_with(push_stream_error)
       end
       stream.close
     end
@@ -438,11 +438,11 @@ module HTTP3
       yield
       raise ConnectionError.new(ErrorCode::ClosedCriticalStream, "The #{type} stream ended")
     rescue error : ConnectionError
-      fail(error)
+      close_with(error)
     rescue error : QPACK::ConnectionError
-      fail(ConnectionError.new(error.code, error.message || "", cause: error))
+      close_with(ConnectionError.new(error.code, error.message || "", cause: error))
     rescue error : QUIC::StreamReset
-      fail(ConnectionError.new(ErrorCode::ClosedCriticalStream, "The #{type} stream was reset", cause: error))
+      close_with(ConnectionError.new(ErrorCode::ClosedCriticalStream, "The #{type} stream was reset", cause: error))
     rescue QUIC::ConnectionError | QPACK::StreamCancelledError
       # The connection is over.
     end
@@ -520,7 +520,7 @@ module HTTP3
         datagrams.route(data)
       end
     rescue error : ConnectionError
-      fail(error)
+      close_with(error)
     end
 
     # Starts to keep the datagrams for the request *id*. Nil if datagrams are not

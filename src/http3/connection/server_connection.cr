@@ -80,7 +80,7 @@ module HTTP3
     private def abandon(stream, error) : Nil
       code = ErrorCode::InternalError
       case error
-      when ConnectionError   then return fail(error)
+      when ConnectionError   then return close_with(error)
       when QUIC::StreamReset then code = ErrorCode::RequestCancelled
       when IO::TimeoutError  then code = ErrorCode::RequestRejected
       when IO::Error         then Log.debug(exception: error) { "Request of #{@session.remote_address} failed" }
@@ -99,11 +99,11 @@ module HTTP3
         # Raises if it is invalid.
         head.content_length
       rescue error : StreamError
-        message.abort(error.code)
+        message.cancel(error.code)
         raise error
       rescue error : IO::TimeoutError
         # The client may try again.
-        message.abort(ErrorCode::RequestRejected)
+        message.cancel(ErrorCode::RequestRejected)
         raise error
       rescue QPACK::FieldSectionTooLargeError
         message.write_head(ResponseHead.new(:request_header_fields_too_large).to_fields)

@@ -103,7 +103,7 @@ module HTTP3
         return if @closed
         @upload_error = error
         # Wakes up the other fiber.
-        message.abort(ErrorCode::RequestCancelled)
+        message.cancel(ErrorCode::RequestCancelled)
       end
 
       # What the fiber that sends the body failed with, if it did.
@@ -117,10 +117,10 @@ module HTTP3
           next if head.status.informational?
           return @response = build_response(message, head)
         end
-        message.abort(ErrorCode::ExcessiveLoad)
+        message.cancel(ErrorCode::ExcessiveLoad)
         raise StreamError.new(ErrorCode::ExcessiveLoad, "Too many informational responses")
       rescue error : QPACK::FieldSectionTooLargeError
-        message.abort(ErrorCode::ExcessiveLoad)
+        message.cancel(ErrorCode::ExcessiveLoad)
         raise StreamError.new(ErrorCode::ExcessiveLoad, "Too many headers", cause: error)
       end
 
@@ -129,7 +129,7 @@ module HTTP3
         head.content_length
         head
       rescue error : StreamError
-        message.abort(error.code)
+        message.cancel(error.code)
         raise error
       end
 
@@ -189,7 +189,7 @@ module HTTP3
           # Others may use the body from now on.
           upload.receive?
         end
-        message.abort(ErrorCode::RequestCancelled) unless message.ended?
+        message.cancel(ErrorCode::RequestCancelled) unless message.ended?
         @connection.close_request(message)
       end
     end

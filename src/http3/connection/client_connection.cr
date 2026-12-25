@@ -63,7 +63,7 @@ module HTTP3
         datagrams = open_datagrams(message.id)
         message.write_head(head.to_fields)
       rescue error
-        message.abort(ErrorCode::RequestCancelled)
+        message.cancel(ErrorCode::RequestCancelled)
         close_datagrams(message.id)
         close_request(message)
         raise error
@@ -147,7 +147,7 @@ module HTTP3
         @requests.values.select { |message| message.id >= id }
       end
       # Wakes up whoever waits for the response.
-      refused.each(&.abort(ErrorCode::RequestCancelled))
+      refused.each(&.cancel(ErrorCode::RequestCancelled))
       @extensions.each { |handler| notify(handler, &.going_away) }
       close_drained
     end
@@ -161,7 +161,7 @@ module HTTP3
 
     # Only extensions allow servers to open bidirectional streams.
     private def accept_bidirectional(stream) : Nil
-      return fail(unexpected_stream) if @frame_handlers.empty?
+      return close_with(unexpected_stream) if @frame_handlers.empty?
       slots = @slots ||= Slots.new(@config.max_concurrent_requests)
       return if slots.take { receive_bidirectional(stream) }
       stream.reset(ErrorCode::RequestRejected.value)
@@ -175,7 +175,7 @@ module HTTP3
       return stream.close unless type = stream_type?(FrameReader.new(stream))
       stream.read_timeout = nil
       handler = frame_handler?(type)
-      handler ? take_over(handler, type, stream) : fail(unexpected_stream)
+      handler ? take_over(handler, type, stream) : close_with(unexpected_stream)
     end
 
     private def unexpected_stream : ConnectionError

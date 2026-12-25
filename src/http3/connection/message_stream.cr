@@ -191,11 +191,11 @@ module HTTP3
         yield
       rescue error : ConnectionError
         @failure = error
-        @connection.fail(error)
+        @connection.close_with(error)
         raise error
       rescue error : StreamError
         @failure = error
-        abort(error.code)
+        cancel(error.code)
         raise error
       rescue error : QUIC::StreamReset
         @failure = error
@@ -249,7 +249,7 @@ module HTTP3
     end
 
     # Gives up.
-    def abort(code : ErrorCode | UInt64) : Nil
+    def cancel(code : ErrorCode | UInt64) : Nil
       reset(code)
       stop(code)
     end
