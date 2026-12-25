@@ -1,0 +1,305 @@
+# HTTP/3
+
+HTTP/3 (RFC 9114) for Crystal: a server that runs the handlers of `HTTP::Server`, and
+a client that is an `HTTP::Client`. Built on [quic](https://github.com/http-cr/quic)
+and [qpack](https://github.com/http-cr/qpack).
+
+- Handlers get a genuine `HTTP::Server::Context`: `HTTP::StaticFileHandler`,
+  `HTTP::CompressHandler`, `HTTP::ErrorHandler`, `HTTP::LogHandler`, cookies and
+  redirections work
+- Bodies are streamed in both directions, with backpressure
+- Runs next to HTTP/1.1 in the same `HTTP::Server`, and announces itself (`Alt-Svc`)
+- Any number of requests at a time on one connection, which the client keeps, and
+  replaces when necessary
+- Trailers, informational responses (103 Early Hints), `Expect: 100-continue`
+- Priorities (RFC 9218) that decide what is sent first
+- Graceful shutdown that does not lose requests
+- Limits for everything a peer can make this side hold or wait for
+- Extended CONNECT (RFC 9220), HTTP datagrams and capsules (RFC 9297), and other
+  hooks for protocols on top of HTTP/3, like WebTransport
+
+## Installation
+
+```yaml
+dependencies:
+  http3:
+    github: http-cr/http3
+    version: ~> 1.0
+```
+
+Requires Crystal 1.22 or later, Linux or macOS. `shards install` uses the system's
+OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise, which
+needs a C compiler, CMake and Perl. See the
+[ngtcp2 shard](https://github.com/http-cr/ngtcp2#installation) for details.
+
+## Usage
+
+This program is a server and its client. It needs a certificate for `localhost`,
+and that of the authority that issued it.
+
+```crystal
+require "http3"
+
+context = OpenSSL::SSL::Context::Server.new
+context.certificate_chain = "server.crt"
+context.private_key = "server.key"
+
+server = HTTP3::Server.new(context, [HTTP::ErrorHandler.new, HTTP::CompressHandler.new]) do |context|
+  name = context.request.query_params["name"]? || "you"
+  context.response.content_type = "text/plain"
+  context.response.puts "Hello #{name}, this is #{context.request.version}"
+end
+address = server.bind("localhost", 0)
+spawn { server.listen }
+
+context = OpenSSL::SSL::Context::Client.new
+context.ca_certificates = "ca.crt"
+
+client = HTTP3::Client.new("localhost", address.port, context)
+puts client.get("/?name=Crystal").body
+client.close
+
+server.close
+```
+
+It prints:
+
+```text
+Hello Crystal, this is HTTP/3
+```
+
+### Together with HTTP/1.1
+
+Browsers use HTTP/3 only after a server told them over TCP that it is there.
+`HTTP3::AltSvcHandler` does that, and `HTTP3::Server#listener` makes an
+`HTTP::Server` start and stop the other server too:
+
+```crystal
+def serve(certificate : String, key : String)
+  # One for each: HTTP/3 needs other settings than HTTPS over TCP.
+  tcp, udp = {1, 2}.map do
+    context = OpenSSL::SSL::Context::Server.new
+    context.certificate_chain = certificate
+    context.private_key = key
+    context
+  end
+
+  hello = ->(context : HTTP::Server::Context) { context.response.print "Hello" }
+  handler = HTTP::Server.build_middleware([HTTP3::AltSvcHandler.new(443), HTTP::CompressHandler.new], hello)
+
+  http3 = HTTP3::Server.new(udp, handler)
+  http3.bind("0.0.0.0", 443)
+
+  server = HTTP::Server.new(handler)
+  server.bind_tls("0.0.0.0", 443, tcp)
+  server.bind(http3.listener)
+  server.listen
+end
+```
+
+### Handlers
+
+Every request has a fiber of its own. The request is an `HTTP3::Server::Request`, and
+the response an `HTTP3::Server::Response`, for what only HTTP/3 has:
+
+```crystal
+def upload(context : HTTP::Server::Context)
+  # Waits for data as it arrives. An error means that the body is incomplete.
+  if body = context.request.body
+    size = File.open("upload", "w") { |file| IO.copy(body, file) }
+  end
+
+  response = context.response
+  response.puts size || 0
+  response.flush # The client has it now.
+
+  if response.is_a?(HTTP3::Server::Response)
+    response.priority = HTTP3::Priority.new(1)
+    response.trailers["X-Status"] = "complete"
+  end
+end
+```
+
+If a handler raises, the client gets status 500, or a reset stream if part of the
+response was sent already; it can always tell whether a response is complete.
+`HTTP::Server::Response#upgrade`, and so `HTTP::WebSocketHandler`, does not work: HTTP/3
+has no such thing, and clients get an error.
+
+### Client
+
+`HTTP3::Client` has all methods of `HTTP::Client`, and any number of fibers can use
+the same one at once:
+
+```crystal
+def sizes(client : HTTP3::Client, paths : Array(String)) : Array(Int64)
+  results = Array.new(paths.size, 0_i64)
+  WaitGroup.wait do |group|
+    paths.each_with_index do |path, index|
+      group.spawn do
+        # With a block, the body is not held in memory.
+        client.get(path) { |response| results[index] = IO.copy(response.body_io, IO::Memory.new) }
+      end
+    end
+  end
+  results
+end
+```
+
+The certificate of the server has to be for the host, and issued by an authority that
+the system, or the TLS context you pass, trusts.
+
+```crystal
+def careful(host : String, file : File) : String
+  client = HTTP3::Client.new(host)
+  client.connect_timeout = 5.seconds
+  client.read_timeout = 30.seconds
+  client.post("/", HTTP::Headers{"Content-Length" => file.size.to_s}, file).body
+rescue error : IO::TimeoutError
+  "It takes too long"
+rescue error : QUIC::CertificateError
+  "The server is not #{host}"
+rescue error : QUIC::StreamReset
+  "The server gave up: #{error.code}"
+rescue error : IO::Error
+  "No complete response: #{error.message}"
+ensure
+  client.try &.close
+end
+```
+
+Requests that the server has certainly not processed, because it is shutting down or
+too busy, are sent again by themselves, up to twice, if their body is a `String` or
+`Bytes`. So are requests without a body to a connection that breaks, if repeating
+them is harmless, as with `GET`.
+
+There is no fallback to HTTP/1.1, no proxy support, and no reading of `Alt-Svc`.
+
+### Limits
+
+```crystal
+config = HTTP3::Config.new
+config.max_request_body_size = 10_000_000 # else status 413; no limit by default
+config.max_header_size = 32_768           # else status 431
+config.max_concurrent_requests = 50       # per connection, and as many can wait
+config.header_timeout = 5.seconds
+config.read_timeout = 20.seconds          # for the next part of a request body
+config.idle_timeout = 30.seconds          # without any request
+config.quic.max_connections = 50_000
+```
+
+All of them are per connection, except the last. `HTTP3::Config#quic` is the
+[configuration of the transport](https://github.com/http-cr/quic#configuration), with
+the sizes of all buffers.
+
+### Extensions
+
+An `HTTP3::Extension` can announce settings, accept extended CONNECT requests, send and
+receive datagrams, and take over streams of its own types, in servers and clients. This
+one echoes everything:
+
+```crystal
+class Echo < HTTP3::Extension
+  def protocols : Enumerable(String)
+    {"echo"}
+  end
+
+  def datagrams? : Bool
+    true
+  end
+
+  def attach(connection : HTTP3::Connection) : HTTP3::Extension::Handler
+    Handler.new
+  end
+
+  class Handler < HTTP3::Extension::Handler
+    def accept_connect(request : HTTP3::ConnectRequest) : Nil
+      tunnel = request.accept
+      spawn do
+        while datagram = tunnel.receive_datagram
+          tunnel.send_datagram(datagram)
+        end
+      rescue error : QUIC::Error
+        # The connection is over.
+      end
+      IO.copy(tunnel, tunnel)
+    end
+  end
+end
+
+def echo(context : OpenSSL::SSL::Context::Server) : HTTP3::Server
+  HTTP3::Server.new(context, extensions: {Echo.new}, &.response.print("Try CONNECT"))
+end
+
+def shout(client : HTTP3::Client) : String?
+  tunnel = client.connection.connect("echo", authority: "localhost", path: "/")
+  tunnel.wait_accepted
+  tunnel.puts "Is anybody there?"
+  tunnel.gets
+ensure
+  tunnel.try &.close
+end
+```
+
+## Concurrency
+
+All methods can be called from any fiber, also in parallel, except that a request or a
+response belongs to its handler: one fiber may read the request while another writes the
+response, but not more. A slow handler or a slow client does not hold up anybody else.
+
+With several threads in the execution context, connections and handlers are spread over
+them:
+
+```crystal
+Fiber::ExecutionContext.default.resize(System.cpu_count.to_i)
+```
+
+Use Crystal 1.22.1 or later for that, because of
+[bugs of earlier versions](https://github.com/http-cr/quic#concurrency).
+
+## Limitations
+
+- No server push. Browsers have dropped it. The client does not allow it, as is its
+  right, and `103 Early Hints` does most of what it was for.
+- No early data (0-RTT) for requests.
+- No `ORIGIN` frames, and no connections shared by several hosts in the client.
+- No HTTP/1.1 upgrades, and no WebSockets over HTTP/3 (RFC 9220); the latter could be an
+  extension.
+- `HTTP::Server#max_headers_size` and the like do not apply: see `HTTP3::Config`.
+- Those of [quic](https://github.com/http-cr/quic#limitations).
+
+## Development
+
+```sh
+shards install
+crystal spec
+crystal tool format --check src spec tools
+ameba src spec tools
+```
+
+The specs use UDP sockets of the loopback interface. Many of them use a peer that writes
+every byte itself, to violate the protocol. They also run the examples in this file and
+in the documentation.
+
+| Tool | |
+|---|---|
+| `tools/h3spec.sh` | checks conformance with [h3spec](https://github.com/kazu-yamamoto/h3spec) |
+| `tools/interop.sh` | tests against [aioquic](https://github.com/aiortc/aioquic) in both directions |
+| `tools/browser.sh` | loads a page with a headless Chrome |
+| `tools/soak.cr` | thousands of connections and large bodies, looking for leaks and damaged data |
+| `tools/benchmark.cr` | measures requests per second, latency, throughput, memory and idle CPU time |
+
+## Contributing
+
+1. Fork it (<https://github.com/http-cr/http3/fork>)
+2. Create your feature branch (`git checkout -b my-new-feature`)
+3. Commit your changes with specs (`git commit -am 'Add some feature'`)
+4. Push to the branch (`git push origin my-new-feature`)
+5. Create a new pull request
+
+## Contributors
+
+- [Stephen Belanger](https://github.com/Qard) - creator and maintainer
+
+## License
+
+MIT, see [LICENSE](LICENSE).
