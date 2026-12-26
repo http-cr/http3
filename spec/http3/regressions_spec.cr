@@ -1,0 +1,358 @@
+require "../spec_helper"
+
+private class TestBidiExtension < HTTP3::Extension
+  FRAME_TYPE = 0x41_u64
+
+  getter accepted = Channel(UInt64).new(10)
+
+  def frame_types : Indexable(UInt64)
+    {FRAME_TYPE}
+  end
+
+  def attach(connection : HTTP3::Connection) : HTTP3::Extension::Handler
+    Handler.new(@accepted)
+  end
+
+  private class Handler < HTTP3::Extension::Handler
+    def initialize(@accepted : Channel(UInt64))
+    end
+
+    def accept_stream(type : UInt64, stream : QUIC::Stream) : Nil
+      @accepted.send(stream.id.to_u64)
+      IO.copy(stream, stream)
+      stream.close
+    end
+  end
+end
+
+private class TestConnectExtension < HTTP3::Extension
+  getter tunnels = Channel(HTTP3::Tunnel).new(4)
+  getter release = Channel(Nil).new
+
+  def protocols : Indexable(String)
+    {"test-tunnel"}
+  end
+
+  def datagrams? : Bool
+    true
+  end
+
+  def attach(connection : HTTP3::Connection) : HTTP3::Extension::Handler
+    Handler.new(@tunnels, @release)
+  end
+
+  private class Handler < HTTP3::Extension::Handler
+    def initialize(@tunnels : Channel(HTTP3::Tunnel), @release : Channel(Nil))
+    end
+
+    def accept_connect(request : HTTP3::ConnectRequest) : Nil
+      tunnel = request.accept
+      @tunnels.send(tunnel)
+      # Do NOT read from the tunnel until released so client writes hit flow control.
+      @release.receive?
+      tunnel.close
+    end
+  end
+end
+
+describe "HTTP3 review regressions" do
+  describe "Tunnel mid-write close and timeout (H1)" do
+    it "resets instead of killing the shared connection when closed mid-write from another fiber" do
+      ext = TestConnectExtension.new
+      config = HTTP3::Config.new
+      config.quic.stream_window = 16_384
+      config.quic.send_buffer_size = 16_384
+
+      app = handler do |context|
+        body = context.request.body.try(&.gets_to_end) || ""
+        context.response.print("ok:#{body.bytesize}")
+      end
+
+      with_server(app, config, extensions: {ext}) do |port|
+        client = new_client(port, config: config, extensions: {TestConnectExtension.new})
+        begin
+          tunnel = client.connection.connect("test-tunnel", authority: "127.0.0.1:#{port}", path: "/t")
+          tunnel.wait_accepted
+          # Server never reads from the tunnel, so a large write blocks on flow control.
+          big = Bytes.new(256_000, 0x41_u8)
+          writer = in_fiber { tunnel.write(big) }
+          sleep 30.milliseconds
+          tunnel.close
+          receive(writer).should be_a(IO::Error)
+
+          # Unrelated request on the SAME connection must still succeed.
+          response = client.post("/after", body: "hello world")
+          response.status_code.should eq 200
+          response.body.should eq "ok:11"
+        ensure
+          ext.release.close
+          client.close
+        end
+      end
+    end
+
+    it "resets instead of killing the shared connection after write_timeout" do
+      ext = TestConnectExtension.new
+      config = HTTP3::Config.new
+      config.quic.stream_window = 16_384
+      config.quic.send_buffer_size = 16_384
+
+      app = handler(&.response.print("alive"))
+
+      with_server(app, config, extensions: {ext}) do |port|
+        client = new_client(port, config: config, extensions: {TestConnectExtension.new})
+        begin
+          tunnel = client.connection.connect("test-tunnel", authority: "127.0.0.1:#{port}", path: "/t")
+          tunnel.wait_accepted
+          tunnel.write_timeout = 30.milliseconds
+          expect_raises(IO::TimeoutError) { tunnel.write(Bytes.new(256_000, 0x42_u8)) }
+          # Further writes on the broken frame must also be rejected.
+          expect_raises(IO::Error) { tunnel.write("more".to_slice) }
+          tunnel.close
+
+          response = client.get("/still-alive")
+          response.status_code.should eq 200
+          response.body.should eq "alive"
+        ensure
+          ext.release.close
+          client.close
+        end
+      end
+    end
+  end
+
+  it "routes extension bidirectional streams after GOAWAY while refusing new HTTP requests" do
+    ext = TestBidiExtension.new
+    gate = Channel(Nil).new
+    started = Channel(Nil).new
+    app = handler do |context|
+      started.send(nil)
+      gate.receive?
+      context.response.print("done")
+    end
+
+    with_server(app, extensions: {ext}) do |port, server|
+      client = new_client(port, extensions: {TestBidiExtension.new})
+      begin
+        # Keep one request open so shutdown stays in the draining phase after final GOAWAY.
+        inflight = in_fiber { client.get("/hold").body }
+        wait(started)
+        conn = client.connection
+        closing = in_fiber { server.close(5.seconds) }
+        eventually { server.connections.first?.try(&.@goaway_id) != nil }
+
+        # A new bidirectional extension stream above goaway_id must still work.
+        stream = conn.open_stream(:bidirectional, TestBidiExtension::FRAME_TYPE)
+        stream << "ping"
+        stream.close_write
+        stream.gets_to_end.should eq "ping"
+        stream.close
+
+        # A new HTTP request above goaway_id on the raw session must be refused.
+        req_stream = conn.session.open_stream
+        req_stream.write(Raw.get("/rejected"))
+        req_stream.close_write
+        expect_raises(QUIC::StreamReset) { req_stream.gets_to_end }.code.should eq HTTP3::ErrorCode::RequestRejected.value
+        req_stream.close
+
+        gate.close
+        receive(inflight).should eq "done"
+        receive(closing)
+      ensure
+        gate.close
+        client.close
+      end
+    end
+  end
+
+  it "does not cut off a request accepted during idle shutdown at header_timeout (M1)" do
+    config = HTTP3::Config.new
+    config.idle_timeout = 80.milliseconds
+    config.header_timeout = 100.milliseconds
+
+    started = Channel(Nil).new(1)
+    app = handler do |context|
+      if context.request.path == "/slow"
+        started.send(nil)
+        sleep 250.milliseconds
+      end
+      context.response.print("completed")
+    end
+
+    with_server(app, config) do |port, server|
+      RawClient.open(port) do |client|
+        client.request(Raw.get("/warmup")).body.should eq "completed"
+        conn = server.connections.first
+        # Trigger idle shutdown directly (`shutdown(nil)`) while a request is accepted.
+        slow = in_fiber { client.request(Raw.get("/slow")).body }
+        receive(started)
+        shutdown = in_fiber { conn.shutdown(nil) }
+        # Even though /slow takes 250ms (> header_timeout of 100ms), idle shutdown
+        # must let the accepted request finish cleanly.
+        receive(slow).should eq "completed"
+        receive(shutdown)
+      end
+    end
+  end
+
+  it "wakes queued open_request on GOAWAY and bounds waiting by read_timeout (M2)" do
+    config = HTTP3::Config.new
+    config.quic.max_streams_bidi = 1
+    started = Channel(Nil).new
+    gate = Channel(Nil).new
+    app = handler do |context|
+      if context.request.path == "/slow"
+        started.send(nil)
+        gate.receive?
+      end
+      context.response.print(context.request.path)
+    end
+
+    with_server(app, config) do |port|
+      # 1) read_timeout bounds open_request when write_timeout is nil.
+      client1 = HTTP3::Client.new("127.0.0.1", port, Fixtures.client_context)
+      client1.read_timeout = 150.milliseconds
+      slow1 = in_fiber { client1.get("/slow").body }
+      receive(started)
+      begin
+        expect_raises(IO::TimeoutError) { client1.get("/queued") }
+      ensure
+        gate.close
+        receive(slow1)
+        client1.close
+      end
+
+      # 2) GOAWAY unblocks a queued open_request so Client retries on a fresh connection.
+      gate2 = Channel(Nil).new
+      started2 = Channel(Nil).new
+      app2 = handler do |context|
+        if context.request.path == "/slow"
+          started2.send(nil)
+          gate2.receive?
+        end
+        context.response.print(context.request.path)
+      end
+      with_server(app2, config) do |port2, server2|
+        client2 = new_client(port2)
+        begin
+          slow2 = in_fiber { client2.get("/slow").body }
+          receive(started2)
+          conn = server2.connections.first
+          queued = in_fiber { client2.get("/after-goaway").body }
+          sleep 30.milliseconds
+          # Trigger GOAWAY on that server connection while /after-goaway waits for a stream.
+          spawn { conn.shutdown(5.seconds) }
+          receive(queued).should eq "/after-goaway"
+          gate2.close
+          receive(slow2).should eq "/slow"
+        ensure
+          gate2.close
+          client2.close
+        end
+      end
+    end
+  end
+
+  it "detects forwarded Early-Data: 1 headers (M3)" do
+    forwarded = Channel(Bool).new(2)
+    app = handler do |context|
+      req = context.request.as(HTTP3::Server::Request)
+      forwarded.send(req.forwarded_early_data?)
+      context.response.print("ok")
+    end
+
+    with_client(app) do |client|
+      client.get("/plain").body.should eq "ok"
+      receive(forwarded).should be_false
+      client.get("/proxied", HTTP::Headers{"Early-Data" => "1"}).body.should eq "ok"
+      receive(forwarded).should be_true
+    end
+  end
+
+  it "refuses sending datagrams after Tunnel#close_write (L1)" do
+    ext = TestConnectExtension.new
+    with_server(handler { }, extensions: {ext}) do |port|
+      client = new_client(port, extensions: {TestConnectExtension.new})
+      begin
+        tunnel = client.connection.connect("test-tunnel", authority: "127.0.0.1:#{port}", path: "/d")
+        tunnel.wait_accepted
+        tunnel.close_write
+        expect_raises(IO::Error) { tunnel.send_datagram("nope".to_slice) }
+        expect_raises(IO::Error) { tunnel.send_datagram?("nope".to_slice) }
+        tunnel.close
+      ensure
+        ext.release.close
+        client.close
+      end
+    end
+  end
+
+  it "does not leak trailers set before a handler raises onto the 500 response (L2)" do
+    app = handler do |context|
+      response = context.response.as(HTTP3::Server::Response)
+      response.trailers["x-status"] = "complete"
+      raise "handler failed"
+    end
+
+    with_client(app) do |client|
+      response = client.get("/boom")
+      response.status_code.should eq 500
+      response.trailers.should be_nil
+    end
+  end
+
+  it "omits content-length on 2xx responses to plain CONNECT (L3)" do
+    app = handler do |context|
+      context.response.status = :ok
+    end
+
+    with_server(app) do |port|
+      RawClient.open(port) do |client|
+        headers = QPACK::Headers.new([{":method", "CONNECT"}, {":authority", "example.com:443"}])
+        response = client.request(Raw.frame(1, QPACK::Encoder.new.encode(0_u64, headers)))
+        response.status.should eq "200"
+        response.headers.any? { |name, _| name == "content-length" }.should be_false
+      end
+    end
+  end
+
+  it "does not leak a slot when a task raises in HTTP3::Slots (L4)" do
+    slots = HTTP3::Slots.new(1)
+    done = Channel(Nil).new(1)
+    slots.take { raise "unexpected" }.should be_true
+    slots.take { done.send(nil) }.should be_true
+    receive(done)
+  end
+
+  it "rejects PRIORITY_UPDATE beyond the stream limit with H3_ID_ERROR (L5)" do
+    with_server(handler(&.response.print("ok"))) do |port|
+      RawClient.open(port) do |client|
+        # Default max_streams_bidi is 128 (max valid ID 508); stream ID 4000 is far beyond.
+        payload = IO::Memory.new
+        HTTP3::Varint.write(payload, 4000_u64)
+        payload << "u=0"
+        client.control.write(Raw.frame(0xf0700, payload.to_slice))
+        reason = client.session.wait_closed(LIMIT)
+        reason.code.should eq HTTP3::ErrorCode::IdError.value
+      end
+    end
+  end
+
+  it "uploads IO::Memory bodies larger than SMALL_BODY directly and supports LimitedBody#peek (P1 & P3)" do
+    app = handler do |context|
+      data = context.request.body.try(&.gets_to_end) || ""
+      context.response.print("line1\nline2:#{data.bytesize}\n")
+    end
+
+    client_config = HTTP3::Config.new
+    client_config.max_response_body_size = 1024
+    with_client(app, client_config: client_config) do |client|
+      payload = "x" * 10_000
+      client.post("/upload", body: payload) do |response|
+        response.body_io.peek.should_not(be_nil).empty?.should be_false
+        response.body_io.gets.should eq "line1"
+        response.body_io.gets.should eq "line2:10000"
+      end
+    end
+  end
+end

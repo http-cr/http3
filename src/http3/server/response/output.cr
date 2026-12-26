@@ -19,7 +19,7 @@ module HTTP3
         # Whether the content is not sent.
         @bodiless = false
 
-        def initialize(io : IO, @message : MessageStream, @head_only : Bool)
+        def initialize(io : IO, @message : MessageStream, @head_only : Bool, @connect : Bool = false)
           super(io)
         end
 
@@ -29,6 +29,8 @@ module HTTP3
           @content_length = nil
           @sent = 0_i64
           @bodiless = false
+          response.trailers.clear
+          response.never_indexed.clear
         end
 
         private def unbuffered_write(slice : Bytes) : Nil
@@ -60,6 +62,8 @@ module HTTP3
         private def announce_length : Nil
           return if response.headers_sent? || response.headers.has_key?("Content-Length")
           status = response.status
+          # RFC 9110 section 9.3.6 forbids Content-Length on 2xx CONNECT responses.
+          return if @connect && status.success?
           response.content_length = @out_count unless status.not_modified? || status.no_content? || status.informational?
         end
 

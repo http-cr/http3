@@ -100,10 +100,7 @@ module HTTP3
     # Whether it is known already that the stream has ended.
     def ended? : Bool
       return false if @remaining > 0 || @number_left > 0
-      @stream.read_timeout = Time::Span::ZERO
-      @stream.peek.empty?
-    rescue IO::TimeoutError
-      false
+      @stream.eof_now?
     end
 
     private def wait(&)

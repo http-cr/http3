@@ -266,7 +266,9 @@ describe "Limits of a server" do
   end
 
   it "does not keep any number of priorities for requests to come" do
-    with_server(handler { |context| context.response << context.request.as(HTTP3::Server::Request).priority.urgency }) do |port, server|
+    config = HTTP3::Config.new
+    config.quic.max_streams_bidi = 200
+    with_server(handler { |context| context.response << context.request.as(HTTP3::Server::Request).priority.urgency }, config) do |port, server|
       RawClient.open(port) do |client|
         128.times { |index| client.control.write(Raw.frame(0xf0700, Raw.join(Raw.varint(4 * index), "u=1".to_slice))) }
         eventually { server.connections[0]?.try { |connection| connection.@early_priorities.has_key?(4_u64 * 127) } || false }

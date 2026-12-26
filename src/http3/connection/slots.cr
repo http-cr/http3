@@ -33,7 +33,11 @@ module HTTP3
 
     private def work(task : ->) : Nil
       while task
-        task.call
+        begin
+          task.call
+        rescue error
+          Log.error(exception: error) { "Unhandled exception in HTTP3 request slot" }
+        end
         task = @mutex.synchronize do
           @waiting.shift? || begin
             @running -= 1

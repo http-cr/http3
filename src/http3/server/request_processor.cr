@@ -9,7 +9,7 @@ module HTTP3
 
       def process(message : MessageStream, head : RequestHead) : Nil
         length = head.content_length
-        response = Response.new(message, head_only: head.method == "HEAD")
+        response = Response.new(message, head_only: head.method == "HEAD", connect: head.method == "CONNECT")
         message.begin_content(length)
         limit = @config.max_request_body_size
         if limit && length && length > limit

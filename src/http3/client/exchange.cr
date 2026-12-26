@@ -47,7 +47,8 @@ module HTTP3
       # Sends the request, and waits for the headers of the response.
       def start : Nil
         head = request_head
-        message = @message = @connection.open_request(@write_timeout) || raise Error.new("The connection is going away")
+        open_timeout = @write_timeout || @read_timeout || @connect_timeout
+        message = @message = @connection.open_request(open_timeout) || raise Error.new("The connection is going away")
         message.stream.write_timeout = @write_timeout
         message.reader.timeout = @read_timeout
         message.header_priority = Priority.parse(head.headers["Priority"])
@@ -123,6 +124,33 @@ module HTTP3
       end
 
       private def upload(message) : Nil
+        if (memory = @body.io).is_a?(IO::Memory)
+          upload_memory(message, memory)
+        else
+          upload_io(message)
+        end
+      rescue error
+        return if @closed
+        @upload_error = error
+        # Wakes up the other fiber.
+        message.cancel(ErrorCode::RequestCancelled)
+      end
+
+      private def upload_memory(message, memory : IO::Memory) : Nil
+        @body.touched = true
+        remaining = memory.to_slice + memory.pos
+        expected = @body.size
+        if expected && remaining.size != expected
+          raise ArgumentError.new("Content-Length is #{expected}, but the body has #{remaining.size} bytes")
+        end
+        unless remaining.empty?
+          return unless write_body(message, remaining)
+          memory.pos = memory.size
+        end
+        message.finish
+      end
+
+      private def upload_io(message) : Nil
         buffer = Bytes.new(IO::DEFAULT_BUFFER_SIZE)
         sent = 0_i64
         expected = @body.size
@@ -137,11 +165,6 @@ module HTTP3
           raise ArgumentError.new("Content-Length is #{expected}, but the body has #{"at least " if sent > expected}#{sent} bytes")
         end
         message.finish
-      rescue error
-        return if @closed
-        @upload_error = error
-        # Wakes up the other fiber.
-        message.cancel(ErrorCode::RequestCancelled)
       end
 
       # Returns nil if the upload was cancelled.

@@ -17,6 +17,10 @@ module HTTP3
         size
       end
 
+      def peek : Bytes?
+        @io.peek
+      end
+
       def write(slice : Bytes) : NoReturn
         raise IO::Error.new("Can't write to HTTP3::Client::LimitedBody")
       end

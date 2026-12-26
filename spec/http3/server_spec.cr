@@ -396,11 +396,11 @@ describe HTTP3::Server do
     end
   end
 
-  it "does not wait for the acknowledgement of headers that could not be sent" do
+  it "releases unsent headers immediately and waits for Stream Cancellation after partial writes" do
     config = HTTP3::Config.new
     config.write_timeout = 20.milliseconds
     failed = Channel(HTTP::Server::ClientError).new(1)
-    # More than the stream takes.
+    # More than the stream's send buffer takes, so HEADERS is only partially written.
     large = handler do |context|
       context.response.headers["X-New"] = "value"
       context.response.headers["X-Large"] = "x" * 500_000
@@ -412,10 +412,15 @@ describe HTTP3::Server do
     with_server(large, config) do |port, server|
       # The client does not read.
       RawClient.open(port, control: Raw.settings({1 => 4096, 7 => 16})) do |client|
+        decoder_stream = Raw.open(client.session, 3)
         client.send(Raw.get("/"))
         receive(failed).cause.should be_a IO::TimeoutError
         encoder = server.connections[0].@encoder
         encoder.insert_count.should be > 0
+        # Part of the HEADERS frame was written, so references stay pinned until
+        # the peer cancels stream 0 on its QPACK decoder stream (RFC 9204 §2.2.2.2).
+        encoder.outstanding_section_count.should eq 1
+        decoder_stream.write(Bytes[0x40])
         eventually { encoder.outstanding_section_count == 0 }
       end
     end

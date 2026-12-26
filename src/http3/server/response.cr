@@ -17,9 +17,9 @@ module HTTP3
       @stream_output : Output
 
       # :nodoc:
-      def initialize(@message, *, head_only : Bool)
+      def initialize(@message, *, head_only : Bool, connect : Bool = false)
         super(NOWHERE, "HTTP/3")
-        @original_output = @output = @stream_output = Output.new(NOWHERE, @message, head_only)
+        @original_output = @output = @stream_output = Output.new(NOWHERE, @message, head_only, connect)
         @stream_output.http3_response = self
       end
 

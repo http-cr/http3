@@ -30,23 +30,26 @@ module HTTP3
 
     private def accept_bidirectional(stream) : Nil
       id = stream.id.to_u64
+      after_goaway = false
       accepted = @mutex.synchronize do
-        next false if (goaway_id = @goaway_id) && id >= goaway_id
+        if (goaway_id = @goaway_id) && id >= goaway_id
+          next false if @frame_handlers.empty?
+          after_goaway = true
+          next true
+        end
         @active += 1
         @streams.add(id)
         true
       end
       return refuse(stream) unless accepted
-      datagrams = open_datagrams(id)
       taken = @slots.take do
-        serve(stream, datagrams)
+        serve(stream, after_goaway: after_goaway)
       ensure
-        leave
+        leave unless after_goaway
       end
       unless taken
-        close_datagrams(id)
         refuse(stream)
-        leave
+        leave unless after_goaway
       end
     end
 
@@ -58,7 +61,7 @@ module HTTP3
       stream.close
     end
 
-    private def serve(stream, datagrams) : Nil
+    private def serve(stream, *, after_goaway : Bool = false) : Nil
       id = stream.id.to_u64
       reader = FrameReader.new(stream)
       reader.deadline = deadline = Time.instant + @config.header_timeout
@@ -66,12 +69,13 @@ module HTTP3
       handler = frame_handler?(type) if type
       stream.release unless handler.try(&.holds_streams?)
       if type && handler
-        close_datagrams(id)
+        ignore_datagrams(id)
         stream.read_timeout = nil
         return take_over(handler, type, stream)
       end
+      return refuse(stream) if after_goaway
       message = MessageStream.new(self, stream, reader, type)
-      receive_request(message, datagrams, deadline)
+      receive_request(message, deadline)
     rescue error
       abandon(stream, error)
     ensure
@@ -97,7 +101,7 @@ module HTTP3
       stream.close
     end
 
-    private def receive_request(message, datagrams, deadline) : Nil
+    private def receive_request(message, deadline) : Nil
       @mutex.synchronize { @requests[message.id] = message }
       begin
         fields = message.read_head(deadline)
@@ -121,9 +125,9 @@ module HTTP3
       message.reader.timeout = @config.read_timeout
       prioritize(message, head)
       if protocol = head.protocol
-        connect(message, datagrams, head, protocol)
+        connect(message, open_datagrams(message.id), head, protocol)
       else
-        close_datagrams(message.id)
+        ignore_datagrams(message.id)
         @processor.process(message, head)
       end
     end
@@ -164,6 +168,8 @@ module HTTP3
       raise ConnectionError.new(ErrorCode::IdError, "PRIORITY_UPDATE for something that is no request") unless id % 4 == 0
       priority = Priority.parse(io.gets_to_end)
       @mutex.synchronize do
+        limit_id = @streams.next_id + @config.quic.max_streams_bidi.to_u64 * 4
+        raise ConnectionError.new(ErrorCode::IdError, "PRIORITY_UPDATE for stream #{id} beyond stream limit") if id >= limit_id
         if request = @requests[id]?
           request.updated_priority = priority
         elsif @streams.expected?(id) || @active > @requests.size
@@ -191,9 +197,9 @@ module HTTP3
     end
 
     # :nodoc:
-    def shutdown(timeout : Time::Span) : Nil
-      deadline = Time.instant + timeout
-      if timeout.positive? && !closed?
+    def shutdown(timeout : Time::Span?) : Nil
+      deadline = timeout.try { |span| Time.instant + span }
+      if (timeout.nil? || timeout.positive?) && !closed?
         @extensions.each { |handler| notify(handler, &.going_away) }
         @mutex.synchronize { @ending = true }
         # The client may be about to send requests. Lets those pass that it sends
@@ -203,9 +209,10 @@ module HTTP3
         sleep (round_trip * 1.5).clamp(1.millisecond, 1.second)
         id = @mutex.synchronize { @goaway_id = @streams.next_id }
         write_control(:goaway, id)
-        wait_drained(left(deadline))
+        wait_drained(deadline.try { |limit| left(limit) })
       end
-      @session.close(ErrorCode::NoError.value, drain: Math.min(left(deadline), @config.quic.drain_timeout))
+      drain = deadline ? Math.min(left(deadline), @config.quic.drain_timeout) : @config.quic.drain_timeout
+      @session.close(ErrorCode::NoError.value, drain: drain)
     rescue QUIC::ConnectionError
       # Over already.
     end

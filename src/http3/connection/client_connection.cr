@@ -4,6 +4,7 @@ module HTTP3
     @requests = {} of UInt64 => MessageStream
     # The first request that the server does not handle, if it told.
     @goaway_id : UInt64?
+    @goaway_cancel = Channel(Nil).new
     @ready = Channel(Nil).new
     @slots : Slots
 
@@ -119,6 +120,7 @@ module HTTP3
     private def finish : Nil
       # In case an extension failed.
       @ready.close
+      @goaway_cancel.close
       super
     end
 
@@ -171,7 +173,10 @@ module HTTP3
     def open_request(timeout : Time::Span?) : MessageStream?
       return unless enter
       begin
-        stream = @session.open_stream(timeout: timeout)
+        stream = @session.open_stream(timeout: timeout, cancel: @goaway_cancel)
+      rescue QUIC::Cancelled
+        finish_leaving
+        return
       rescue error
         finish_leaving
         raise error
@@ -210,6 +215,7 @@ module HTTP3
     # :nodoc:
     def retire : Nil
       @mutex.synchronize { @ending = true }
+      @goaway_cancel.close
       close_drained
     end
 
@@ -252,6 +258,7 @@ module HTTP3
         @goaway_id = id
         @requests.values.select { |message| message.id >= id }
       end
+      @goaway_cancel.close
       # Wakes up whoever waits for the response.
       refused.each(&.cancel(ErrorCode::RequestCancelled))
       # Servers say it twice, see `ServerConnection#shutdown`.
@@ -260,8 +267,9 @@ module HTTP3
     end
 
     # :nodoc:
-    def shutdown(timeout : Time::Span) : Nil
+    def shutdown(timeout : Time::Span?) : Nil
       @mutex.synchronize { @ending = true }
+      @goaway_cancel.close
       wait_drained(timeout)
       close
     end

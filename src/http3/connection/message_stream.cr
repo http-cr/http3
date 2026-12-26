@@ -52,7 +52,12 @@ module HTTP3
     # The size of the content that was announced, and that was received.
     @expected : UInt64?
     @received = 0_u64
-    @decoding_cancelled = Atomic(Bool).new(false)
+    @decode_mutex = Sync::Mutex.new
+    @decoding_cancelled = false
+    # Tracks the byte offset where the current outgoing frame finishes, so
+    # `finish`/`close` resets instead of sending FIN on a truncated frame.
+    @frame_end = 0_i64
+    @write_broken = false
 
     # *type* is that of the first frame, if it was read already.
     def initialize(@connection, @stream, @reader = FrameReader.new(stream), @type : UInt64? = nil)
@@ -230,8 +235,12 @@ module HTTP3
       end
       section = @reader.payload(Int32::MAX)
       @frame = Frame::None
+      result = @decode_mutex.synchronize do
+        raise Error.new("The stream was abandoned") if @decoding_cancelled
+        @connection.start_decode(id, section)
+      end
       begin
-        @connection.decode(id, section, deadline || Time.instant + @connection.config.header_timeout)
+        @connection.finish_decode(result, deadline || Time.instant + @connection.config.header_timeout)
       rescue error : IO::TimeoutError
         # There is no second chance.
         @failure = error
@@ -262,26 +271,36 @@ module HTTP3
     end
 
     private def cancel_decoding : Nil
-      return if @phase.done? || @decoding_cancelled.swap(true)
-      # After early data was rejected, the ID can be that of another request.
-      @connection.cancel_decoding(id) unless @stream.rejected?
+      @decode_mutex.synchronize do
+        return if @phase.done? || @decoding_cancelled
+        @decoding_cancelled = true
+        # After early data was rejected, the ID can be that of another request.
+        @connection.cancel_decoding(id) unless @stream.rejected?
+      end
     end
 
     # Sends headers, and *content* right after them.
     def write_head(fields : QPACK::Headers, content : Bytes = Bytes.empty) : Nil
+      raise IO::Error.new("Stream frame was interrupted") if @write_broken
       # Not worth the trouble if nobody wants it.
       @stream.stop_code.try { |code| raise QUIC::StopSending.new(code) }
       section = @connection.encode(id, fields)
       buffer = IO::Memory.new(section.size + 32 + Math.min(content.size, COPY_SIZE))
       Connection.write_frame(buffer, FrameType::Headers, section)
-      complete_at = @stream.bytes_written + buffer.size
+      before = @stream.bytes_written
+      complete_at = before + buffer.size
       begin
-        content.empty? ? @stream.write(buffer.to_slice) : write_data(buffer, content)
+        if content.empty?
+          write_frame_bytes(buffer.to_slice, Bytes.empty)
+        else
+          write_data(buffer, content)
+        end
       ensure
-        if @stream.bytes_written >= complete_at
+        written = @stream.bytes_written
+        if written >= complete_at
           @head_sent = true
-        elsif !@head_sent
-          # Nobody will ever acknowledge it.
+        elsif !@head_sent && written == before
+          # Nothing was sent, not even in part, so nobody can reference these entries.
           @connection.cancel_encoding(id) unless @stream.rejected?
         end
       end
@@ -290,6 +309,7 @@ module HTTP3
     # Sends content.
     def write(content : Bytes) : Nil
       return if content.empty?
+      raise IO::Error.new("Stream frame was interrupted") if @write_broken
       write_data(IO::Memory.new(16 + Math.min(content.size, COPY_SIZE)), content)
     end
 
@@ -298,13 +318,33 @@ module HTTP3
       Varint.write(buffer, content.size)
       copied = content[0, Math.min(content.size, COPY_SIZE)]
       buffer.write(copied)
-      @stream.write(buffer.to_slice)
-      @stream.write(content + copied.size)
+      write_frame_bytes(buffer.to_slice, content + copied.size)
+    end
+
+    private def write_frame_bytes(head : Bytes, tail : Bytes) : Nil
+      start = @stream.bytes_written
+      @frame_end = start + head.size + tail.size
+      begin
+        @stream.write(head) unless head.empty?
+        @stream.write(tail) unless tail.empty?
+      rescue error
+        @write_broken = true if @stream.bytes_written > start && @stream.bytes_written < @frame_end
+        raise error
+      end
+    end
+
+    private def incomplete_frame? : Bool
+      @write_broken || @stream.bytes_written < @frame_end
     end
 
     # Ends what is sent.
     def finish : Nil
-      @stream.close_write
+      if incomplete_frame?
+        @write_broken = true
+        @stream.reset(ErrorCode::RequestCancelled.value)
+      else
+        @stream.close_write
+      end
     end
 
     # Gives up sending, unless everything was sent.
@@ -327,6 +367,7 @@ module HTTP3
     # Releases the stream. What was written is still sent.
     def close : Nil
       stop(ErrorCode::NoError) unless @phase.done?
+      @stream.reset(ErrorCode::RequestCancelled.value) if incomplete_frame?
       @stream.close
     end
   end

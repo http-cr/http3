@@ -230,8 +230,6 @@ module HTTP3
       if type = @mutex.synchronize { @qpack_streams[stream.id]? }
         return critical(type) { receive_instructions(stream, type) }
       end
-      # Before anything is read of it.
-      stream.hold if @hold_streams
       stream.bidirectional? ? accept_bidirectional(stream) : accept_unidirectional(stream)
     end
 
@@ -249,7 +247,7 @@ module HTTP3
     # Ends the connection if nothing happens for too long.
     private def next_arrival : QUIC::Stream | Bytes | Nil
       loop do
-        return @session.next_arrival(idle_time_left)
+        return @session.next_arrival(idle_time_left, hold: @hold_streams)
       rescue IO::TimeoutError
         end_idle
       end
@@ -265,11 +263,14 @@ module HTTP3
     end
 
     private def end_idle : Nil
-      left = idle_time_left
-      return unless left && left.zero?
-      spawn(name: "HTTP3 shutdown") { shutdown(@config.header_timeout) }
-      # Makes sure that this does not happen again.
-      @mutex.synchronize { @ending = true }
+      return unless limit = @config.idle_timeout
+      start = @mutex.synchronize do
+        next false if @ending || @active > 0
+        next false if Time.instant - @last_active < limit
+        @ending = true
+        true
+      end
+      spawn(name: "HTTP3 shutdown") { shutdown(nil) } if start
     end
 
     private def finish : Nil
@@ -335,17 +336,22 @@ module HTTP3
     end
 
     # Waits until there are no requests. Returns false if there still are after
-    # *timeout*.
-    protected def wait_drained(timeout : Time::Span) : Bool
+    # *timeout* (or waits without a deadline if *timeout* is nil).
+    protected def wait_drained(timeout : Time::Span?) : Bool
       drained = @mutex.synchronize do
         return true if idle?
         @drained ||= Channel(Nil).new
       end
-      select
-      when drained.receive?
+      if timeout
+        select
+        when drained.receive?
+          true
+        when timeout(timeout)
+          false
+        end
+      else
+        drained.receive?
         true
-      when timeout(timeout)
-        false
       end
     end
 
@@ -367,7 +373,22 @@ module HTTP3
     #
     # :nodoc:
     def decode(id : UInt64, section : Bytes, deadline : Time::Instant) : QPACK::Headers
-      case result = @decoder.decode(id, section)
+      finish_decode(start_decode(id, section), deadline)
+    end
+
+    # :nodoc:
+    def start_decode(id : UInt64, section : Bytes) : QPACK::Headers | QPACK::BlockedSection
+      @decoder.decode(id, section)
+    rescue error : QPACK::ConnectionError
+      raise ConnectionError.new(error.code, error.message || "", cause: error)
+    rescue error : QPACK::StreamCancelledError
+      raise QUIC::ConnectionError.new(@session.wait_closed) if closed?
+      raise Error.new("The stream was abandoned", cause: error)
+    end
+
+    # :nodoc:
+    def finish_decode(result : QPACK::Headers | QPACK::BlockedSection, deadline : Time::Instant) : QPACK::Headers
+      case result
       in QPACK::Headers        then result
       in QPACK::BlockedSection then result.wait(Math.max(deadline - Time.instant, Time::Span::ZERO))
       end
@@ -610,10 +631,11 @@ module HTTP3
     private abstract def receive_priority_update(type : FrameType, reader : FrameReader) : Nil
     private abstract def push_stream_error : ConnectionError
 
-    # Closes the connection as soon as all requests are done, or after *timeout*.
+    # Closes the connection as soon as all requests are done, or after *timeout*
+    # (nil waits for accepted requests without a shutdown deadline).
     #
     # :nodoc:
-    abstract def shutdown(timeout : Time::Span) : Nil
+    abstract def shutdown(timeout : Time::Span?) : Nil
 
     # Datagrams.
 
@@ -641,6 +663,11 @@ module HTTP3
     # :nodoc:
     def redirect_datagrams(queue : DatagramQueue, sink : Bytes ->) : Nil
       @datagrams.try(&.redirect(queue, sink))
+    end
+
+    # :nodoc:
+    def ignore_datagrams(id : UInt64) : Nil
+      @datagrams.try(&.ignore(id))
     end
 
     # :nodoc:

@@ -43,7 +43,7 @@ module HTTP3
     end
 
     private def self.check(headers, name, value) : Nil
-      raise malformed("Invalid header name #{name.inspect}") if !headers.valid_name?(name) || name.each_byte.any? { |byte| 0x41 <= byte <= 0x5a }
+      raise malformed("Invalid header name #{name.inspect}") if !headers.valid_name?(name) || name.to_slice.any? { |byte| 0x41 <= byte <= 0x5a }
       raise malformed("Invalid value of header #{name}") if !headers.valid_value?(value) || padded?(value)
       raise malformed("Forbidden header #{name}") if name.in?(CONNECTION_SPECIFIC) || name.in?(AMBIGUOUS)
       raise malformed("Invalid value of header te") if name == "te" && value.compare("trailers", case_insensitive: true) != 0
@@ -58,7 +58,7 @@ module HTTP3
     def self.content_length(headers : HTTP::Headers) : UInt64?
       return unless values = headers.get?("content-length")
       value = values[0]
-      size = value.to_u64? if value.each_byte.all? { |byte| 0x30 <= byte <= 0x39 }
+      size = value.to_u64? if value.to_slice.all? { |byte| 0x30 <= byte <= 0x39 }
       raise malformed("Invalid content-length: #{value.inspect}") if size.nil? || size > Int64::MAX || values.any? { |other| other != value }
       size
     end

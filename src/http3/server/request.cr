@@ -34,18 +34,30 @@ module HTTP3
       end
 
       # Whether an attacker may have sent this request, which they recorded before. That is
-      # so if it arrived as early data (0-RTT), and until the handshake is complete; see
-      # `Config#early_data?`. Only requests whose method is safe are handled before.
+      # so if it arrived as early data (0-RTT) directly on this connection, and until the
+      # handshake is complete; see `Config#early_data?`. Only requests whose method is safe
+      # are handled before.
       #
-      # Who forwards such a request to another server should tell it with the header
-      # `Early-Data: 1`, and pass an answer with status 425 on (RFC 8470 section 5).
+      # If the server sits behind a proxy that accepts 0-RTT and forwards requests with
+      # `Early-Data: 1`, check `#forwarded_early_data?` as well: waiting on this connection
+      # cannot rule out a replay that happened at the proxy, so reply with status 425 if a
+      # replay would do harm (RFC 8470 section 5).
       def early_data? : Bool
         @message.stream.early_data? && !@connection.session.established?
       end
 
-      # Waits until it is certain that this request is no replay. Returns at once if it was
-      # not sent as early data. Raises `QUIC::ConnectionError` if it turns out to be one, or
-      # if the connection fails for another reason.
+      # Whether an intermediary indicated with an `Early-Data: 1` header (RFC 8470)
+      # that this request arrived in 0-RTT on an earlier hop. Unlike `#early_data?`,
+      # `#wait_established` cannot protect against replays here; reject unsafe actions
+      # with `425 Too Early`.
+      def forwarded_early_data? : Bool
+        @headers.get?("Early-Data").try(&.any?(&.==("1"))) || false
+      end
+
+      # Waits until it is certain that direct 0-RTT on this connection is no replay.
+      # Returns at once if it was not sent as early data on this connection (this does
+      # not cover `#forwarded_early_data?`). Raises `QUIC::ConnectionError` if it turns
+      # out to be a replay, or if the connection fails for another reason.
       #
       # ```
       # server = HTTP3::Server.new(OpenSSL::SSL::Context::Server.new) do |context|

@@ -88,6 +88,22 @@ module HTTP3
       @mutex.synchronize { @queues[id] }
     end
 
+    # Records that stream *id* will never accept datagrams, dropping any early ones
+    # without allocating a queue.
+    def ignore(id : UInt64) : Nil
+      @mutex.synchronize do
+        @streams.add(id)
+        @early.reject! do |early_id, _|
+          if early_id == id
+            @dropped += 1
+            true
+          else
+            false
+          end
+        end
+      end
+    end
+
     # Forgets datagrams for the stream *id*, now and later.
     def close(id : UInt64) : Nil
       @mutex.synchronize { @queues.delete(id) }.try(&.close)

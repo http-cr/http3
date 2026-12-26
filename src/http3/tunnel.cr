@@ -12,6 +12,7 @@ module HTTP3
   class Tunnel < IO
     getter connection : Connection
     @closed = Atomic(Bool).new(false)
+    @write_closed = Atomic(Bool).new(false)
     @response : ResponseHead?
     # Closed when no more datagrams can be sent or received.
     @datagrams_ended = Channel(Nil).new
@@ -88,7 +89,13 @@ module HTTP3
 
     def read(slice : Bytes) : Int32
       prepare
-      @message.read(slice).tap { check_end }
+      size = @message.read(slice)
+      check_end
+      @connection.close_datagrams(id) if size == 0
+      size
+    rescue error : QUIC::StreamReset
+      @connection.close_datagrams(id)
+      raise error
     end
 
     def peek : Bytes
@@ -121,16 +128,21 @@ module HTTP3
 
     # Ends what this side sends. The other can go on.
     def close_write : Nil
+      @write_closed.set(true)
+      @datagrams_ended.close
       @message.finish
     end
 
     # Gives up sending. The peer gets *code*.
     def reset(code : ErrorCode | UInt64) : Nil
+      @write_closed.set(true)
+      @datagrams_ended.close
       @message.reset(code)
     end
 
     # Gives up receiving. The peer gets *code*.
     def stop_sending(code : ErrorCode | UInt64) : Nil
+      @connection.close_datagrams(id)
       @message.stop(code)
     end
 
@@ -138,6 +150,7 @@ module HTTP3
     # something of the tunnel wakes up.
     def close : Nil
       return if @closed.swap(true)
+      @write_closed.set(true)
       close_datagrams
       @message.close
       @on_close.call
@@ -180,7 +193,7 @@ module HTTP3
 
     private def datagram(data) : Bytes
       check_open
-      raise IO::Error.new("Closed stream") if @datagrams_ended.closed?
+      raise IO::Error.new("Closed stream") if @write_closed.get || @datagrams_ended.closed?
       unless @datagrams && @connection.peer_settings.datagrams?
         raise QUIC::DatagramError.new("HTTP datagrams are not enabled on both sides")
       end
