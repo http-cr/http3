@@ -52,9 +52,8 @@ describe "HTTP3::Server#close" do
         first = client.send(Raw.get("/"))
         receive(requested)
         closing = in_fiber { server.close }
-        # Two GOAWAY frames, after which the ID is known.
-        eventually { server.connections[0].going_away? }
-        sleep 50.milliseconds
+        # Until then, requests are still accepted.
+        eventually { server.connections[0].@goaway_id != nil }
         late = client.send(Raw.get("/late"))
         Raw.reset_code(late).should eq Code::RequestRejected.value
         # New connections are refused too.

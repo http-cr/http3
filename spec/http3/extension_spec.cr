@@ -30,6 +30,8 @@ end
 # Fails with *error*, or with what reading the stream raises.
 private class Failing < HTTP3::Extension
   property error : Exception?
+  # The streams that it reads.
+  getter reading = Channel(Nil).new(1)
 
   def frame_types : Enumerable(UInt64)
     {Toy::FRAME_TYPE}
@@ -45,6 +47,7 @@ private class Failing < HTTP3::Extension
 
     def accept_stream(type : UInt64, stream : QUIC::Stream) : Nil
       @owner.error.try { |error| raise error }
+      @owner.reading.send(nil)
       stream.read_byte
     end
   end
@@ -626,7 +629,7 @@ describe HTTP3::Extension do
           # This one is about the stream.
           failing.error = nil
           stream = client.send(Raw.varint(Toy::FRAME_TYPE), fin: false)
-          client.session.drain(LIMIT)
+          receive(failing.reading)
           stream.reset(5)
           stream.read_timeout = LIMIT
           expect_raises(QUIC::StreamReset) { stream.read_byte }

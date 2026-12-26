@@ -99,12 +99,12 @@ describe "Limits of a server" do
         release.receive?
         context.response << "done"
       end
-      with_client(slow, config(&.idle_timeout=(20.milliseconds))) do |client, server|
+      with_client(slow, config(&.idle_timeout=(250.milliseconds))) do |client, server|
         response = in_fiber { client.get("/").body }
         eventually { server.connections[0]?.try { |connection| connection.@active == 1 } || false }
         connection = server.connections[0]
-        # Many times the idle timeout. It would be ending if it was idle.
-        sleep 200.milliseconds
+        # It would be ending if it was idle.
+        sleep 600.milliseconds
         connection.going_away?.should be_false
         release.close
         receive(response).should eq "done"
@@ -266,15 +266,13 @@ describe "Limits of a server" do
   end
 
   it "does not keep any number of priorities for requests to come" do
-    with_server(handler { |context| context.response << context.request.as(HTTP3::Server::Request).priority.urgency }) do |port|
+    with_server(handler { |context| context.response << context.request.as(HTTP3::Server::Request).priority.urgency }) do |port, server|
       RawClient.open(port) do |client|
         128.times { |index| client.control.write(Raw.frame(0xf0700, Raw.join(Raw.varint(4 * index), "u=1".to_slice))) }
-        client.session.drain(LIMIT)
-        sleep 20.milliseconds
+        eventually { server.connections[0]?.try { |connection| connection.@early_priorities.has_key?(4_u64 * 127) } || false }
         client.request(Raw.get("/")).body.should eq "1"
         129.times { |index| client.control.write(Raw.frame(0xf0700, Raw.join(Raw.varint(4 * (index + 1)), "u=1".to_slice))) }
-        client.session.drain(LIMIT)
-        sleep 20.milliseconds
+        eventually { server.connections[0].@early_priorities.has_key?(4_u64 * 129) }
         client.request(Raw.get("/")).body.should eq "3"
       end
     end

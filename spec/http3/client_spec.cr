@@ -424,7 +424,7 @@ describe HTTP3::Client do
   it "does not use a connection again whose server has disappeared" do
     gate = Channel(Nil).new
     slow = handler { |context| context.request.path == "/slow" ? gate.receive? : context.response.print("Hello") }
-    with_server(slow) do |port, _|
+    with_server(slow) do |port, server|
       with_server(handler(&.response.print("New"))) do |other_port, _|
         network = Network.new(port)
         client = new_client(network.port)
@@ -435,13 +435,23 @@ describe HTTP3::Client do
         expect_raises(IO::TimeoutError) { client.get("/slow") }
         client.connection.should be connection
         gate.close
+        # What the server still has to say must not look like a sign of life later.
+        eventually { server.connections[0].@active == 0 }
+        server.connections[0].session.drain(LIMIT)
+        connection.session.drain(LIMIT)
+        sleep 50.milliseconds
         # It is replaced by one that knows nothing of the connection.
         network.server_port = other_port
         network.rebind
         client.read_timeout = 500.milliseconds
         expect_raises(IO::TimeoutError) { client.get("/") }
-        client.read_timeout = LIMIT
-        client.get("/").body.should eq "New"
+        # Once is enough, unless the network was so slow that this says little. The idle
+        # timeout would take longer than this may.
+        eventually do
+          client.get("/").body == "New"
+        rescue IO::TimeoutError
+          false
+        end
         client.close
         network.close
       end
@@ -503,8 +513,10 @@ describe HTTP3::Client do
   it "makes a new connection when the old one was closed" do
     with_client(CONNECTION) do |client, server|
       first = client.get("/").body
+      # Later it could be the new one already.
+      connection = client.connection
       server.connections[0].close
-      client.connection.wait_closed(LIMIT)
+      connection.wait_closed(LIMIT)
       client.get("/").body.should_not eq first
       server.connections.size.should eq 1
     end

@@ -12,7 +12,7 @@ private NOTHING = handler { }
 #
 # How fast the fibers of the handlers are does not matter: the server may not send anything
 # until both responses are waiting to be sent.
-private def share_of_low(low = Raw.get("/low"), high = Raw.get("/high"), handler = NOTHING, & : RawClient ->) : Float64
+private def share_of_low(low = Raw.get("/low"), high = Raw.get("/high"), handler = NOTHING, & : RawClient, HTTP3::Server ->) : Float64
   arrived, written = Channel(Nil).new, Channel(Nil).new
   release = Channel(Nil).new
   body = Bytes.new(WINDOW)
@@ -30,7 +30,7 @@ private def share_of_low(low = Raw.get("/low"), high = Raw.get("/high"), handler
   end
   server_config = HTTP3::Config.new
   server_config.quic.send_buffer_size = WINDOW * 2
-  with_server(both, server_config) do |port|
+  with_server(both, server_config) do |port, server|
     config = QUIC::Config.new
     config.stream_window = config.max_stream_window = WINDOW * 2
     config.connection_window = config.max_connection_window = WINDOW
@@ -40,7 +40,7 @@ private def share_of_low(low = Raw.get("/low"), high = Raw.get("/high"), handler
       fill = client.send(Raw.get("/fill"))
       eventually { client.session.synchronize { client.session.@promised == 0 } }
       streams = {low, high}.map { |content| client.send(content).tap { receive(arrived) } }
-      yield client
+      yield client, server
       release.close
       2.times { receive(written) }
       # Makes room for others.
@@ -75,22 +75,19 @@ describe "Priorities of responses" do
   end
 
   it "can be changed by PRIORITY_UPDATE frames" do
-    share = share_of_low(prioritized("/low", "u=1"), prioritized("/high", "u=5")) do |client|
+    share = share_of_low(prioritized("/low", "u=1"), prioritized("/high", "u=5")) do |client, server|
       client.control.write(Raw.frame(0xf0700, "\x08u=0"))
-      client.session.drain(LIMIT)
-      # Meanwhile the server has looked at it.
-      sleep 20.milliseconds
+      eventually { server.connections[0].@requests[8_u64].client_priority.urgency == 0 }
     end
     share.should be < 0.05
   end
 
   it "are kept if PRIORITY_UPDATE comes before the request" do
     seen = Channel(Int32).new(1)
-    with_server(handler { |context| seen.send(context.request.as(HTTP3::Server::Request).priority.urgency) }) do |port|
+    with_server(handler { |context| seen.send(context.request.as(HTTP3::Server::Request).priority.urgency) }) do |port, server|
       RawClient.open(port) do |client|
         client.control.write(Raw.frame(0xf0700, "\0u=6"))
-        client.session.drain(LIMIT)
-        sleep 20.milliseconds
+        eventually { server.connections[0]?.try { |connection| connection.@early_priorities.has_key?(0_u64) } || false }
         client.request(Raw.get("/", {"priority", "u=2"}))
         receive(seen).should eq 6
         client.request(Raw.get("/", {"priority", "u=2"}))
