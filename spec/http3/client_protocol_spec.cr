@@ -185,9 +185,24 @@ describe HTTP3::ClientConnection do
     expect_connection_error(:frame_unexpected, control: Raw.join(Raw.settings, Raw.frame(0xd, "\0"))) { }
     expect_connection_error(:frame_unexpected, control: Raw.join(Raw.settings, Raw.frame(0xf0700, "\0u=1"))) { }
     expect_connection_error(:id_error, control: Raw.join(Raw.settings, Raw.frame(0x7, "\x01"))) { }
-    expect_connection_error(:id_error, control: Raw.join(Raw.settings, Raw.frame(0x7, "\x04"), Raw.frame(0x7, "\x08"))) { }
     expect_connection_error(:closed_critical_stream, control: nil) { |session| Raw.open(session, 0, Raw.settings).close_write }
     expect_connection_error(:stream_creation_error) { |session| Raw.open(session, 0, Raw.settings) }
+  end
+
+  it "does not let the ID of GOAWAY increase" do
+    # While there is a request, because without one the first is enough to close the connection.
+    act = ->(session : QUIC::Session) do
+      control = Raw.open(session, 0, Raw.settings)
+      while stream = session.accept_stream
+        next unless stream.bidirectional?
+        control.write(Raw.join(Raw.frame(0x7, "\x04"), Raw.frame(0x7, "\x08")))
+      end
+    end
+    with_raw_server(act, control: nil) do |client|
+      connection = client.connection
+      expect_raises(QUIC::ConnectionError, "increased") { client.get("/") }
+      connection.wait_closed(LIMIT).code.should eq Code::IdError.value
+    end
   end
 
   it "does not accept bidirectional streams" do

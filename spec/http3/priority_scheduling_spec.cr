@@ -1,39 +1,56 @@
 require "../spec_helper"
 
-private SIZE = 3_000_000
+private alias Code = HTTP3::ErrorCode
 
-# Requests "/low" and "/high", whose response has *size* bytes. Both wait until the block
-# returns. Then returns how much of the first has arrived when the second is complete.
-private def overtaken(low = Raw.get("/low"), high = Raw.get("/high"), handler = handler { }, *, size = SIZE, & : RawClient ->) : Int32
-  arrived = Channel(Nil).new
+# How many bytes the server may send at once.
+private WINDOW = 1_000_000
+
+private NOTHING = handler { }
+
+# Requests "/low" and "/high", whose handlers wait until the block returns. Then returns
+# which part of what the server sends first belongs to "/low".
+#
+# How fast the fibers of the handlers are does not matter: the server may not send anything
+# until both responses are waiting to be sent.
+private def share_of_low(low = Raw.get("/low"), high = Raw.get("/high"), handler = NOTHING, & : RawClient ->) : Float64
+  arrived, written = Channel(Nil).new, Channel(Nil).new
   release = Channel(Nil).new
+  body = Bytes.new(WINDOW)
   both = handler do |context|
+    if context.request.path == "/fill"
+      2.times { context.response.write(body) }
+      next
+    end
     handler.call(context)
     arrived.send(nil)
     release.receive?
-    context.response.write(Bytes.new(context.request.path == "/high" ? size : SIZE))
+    context.response.write(body)
+    context.response.flush
+    written.send(nil)
   end
-  with_server(both) do |port|
+  server_config = HTTP3::Config.new
+  server_config.quic.send_buffer_size = WINDOW * 2
+  with_server(both, server_config) do |port|
     config = QUIC::Config.new
-    # Nothing but the server decides about the order.
-    config.stream_window = config.max_stream_window = SIZE + 100_000
-    config.connection_window = config.max_connection_window = SIZE * 2 + 200_000
+    config.stream_window = config.max_stream_window = WINDOW * 2
+    config.connection_window = config.max_connection_window = WINDOW
+    # So that nothing more may come before what is there was read.
+    config.memory_limit = 0
     RawClient.open(port, config: config) do |client|
+      fill = client.send(Raw.get("/fill"))
+      eventually { client.session.synchronize { client.session.@promised == 0 } }
       streams = {low, high}.map { |content| client.send(content).tap { receive(arrived) } }
       yield client
       release.close
-      count = Atomic(Int32).new(0)
-      reading = in_fiber do
-        buffer = Bytes.new(65_536)
-        while (read = streams[0].read(buffer)) > 0
-          count.add(read)
-        end
+      2.times { receive(written) }
+      # Makes room for others.
+      fill.stop_sending(Code::RequestCancelled.value)
+      sizes = {0_i64, 0_i64}
+      eventually do
+        sizes = client.session.synchronize { streams.map { |stream| stream.@incoming.bytesize } }
+        sizes.sum > WINDOW - 10_000
       end
-      Raw.read(streams[1]).body.bytesize.should eq size
-      result = count.get
-      receive(reading).should be_nil
-      count.get.should be >= SIZE
-      return result
+      return sizes[0] / sizes.sum
     end
   end
   raise "BUG: unreachable"
@@ -45,26 +62,26 @@ end
 
 describe "Priorities of responses" do
   it "are those of the Priority header of the request" do
-    overtaken(prioritized("/low", "u=5"), prioritized("/high", "u=1")) { }.should be < SIZE // 3
-    overtaken(prioritized("/low", "u=1"), prioritized("/high", "u=5")) { }.should be > SIZE // 3 * 2
+    share_of_low(prioritized("/low", "u=5"), prioritized("/high", "u=1")) { }.should be < 0.05
+    share_of_low(prioritized("/low", "u=1"), prioritized("/high", "u=5")) { }.should be > 0.95
   end
 
   it "are shared evenly if the client says nothing" do
-    overtaken(size: SIZE // 3) { }.should be_close(SIZE // 3, SIZE // 6)
+    share_of_low { }.should be_close(0.5, 0.05)
   end
 
   it "are shared evenly if both are incremental" do
-    overtaken(prioritized("/low", "i"), prioritized("/high", "i"), size: SIZE // 3) { }.should be_close(SIZE // 3, SIZE // 6)
+    share_of_low(prioritized("/low", "i"), prioritized("/high", "i")) { }.should be_close(0.5, 0.05)
   end
 
   it "can be changed by PRIORITY_UPDATE frames" do
-    result = overtaken(prioritized("/low", "u=1"), prioritized("/high", "u=5")) do |client|
-      client.control.write(Raw.frame(0xf0700, "\x04u=0"))
+    share = share_of_low(prioritized("/low", "u=1"), prioritized("/high", "u=5")) do |client|
+      client.control.write(Raw.frame(0xf0700, "\x08u=0"))
       client.session.drain(LIMIT)
       # Meanwhile the server has looked at it.
       sleep 20.milliseconds
     end
-    result.should be < SIZE // 3
+    share.should be < 0.05
   end
 
   it "are kept if PRIORITY_UPDATE comes before the request" do
@@ -113,6 +130,6 @@ describe "Priorities of responses" do
         response.headers["Priority"] = "u=7"
       end
     end
-    overtaken(handler: decide) { }.should be < SIZE // 3
+    share_of_low(handler: decide) { }.should be < 0.05
   end
 end
