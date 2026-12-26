@@ -35,15 +35,16 @@ module HTTP3
       #
       # With *early*, the handshake may not be complete, so that a request can be sent as
       # early data. See `ClientConnection#wait_settled`.
-      def connection(timeout : Time::Span?, *, early : Bool = false) : ClientConnection
+      def connection(timeout : Time::Span?, *, early : Bool = false, generation : UInt64? = nil) : ClientConnection
         deadline = Time.instant + timeout if timeout
-        connection = provide(deadline, early)
+        connection = provide(deadline, early, generation)
         connection.wait_settled(deadline.try(&.-(Time.instant))) unless early
         connection
       end
 
-      private def provide(deadline, early) : ClientConnection
+      private def provide(deadline, early, generation) : ClientConnection
         attempt = @mutex.synchronize do
+          raise Error.new("The client was closed") if generation && generation != @close_generation
           if (connection = @connection) && !connection.going_away?
             return connection
           end

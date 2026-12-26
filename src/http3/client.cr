@@ -156,7 +156,7 @@ module HTTP3
       loop do
         attempt += 1
         early = attempt == 1 && early_data?(request, body)
-        connection = @connector.connection(@connect_timeout, early: early)
+        connection = @connector.connection(@connect_timeout, early: early, generation: generation)
         exchange = Exchange.new(connection, request, body, decompress, @read_timeout, @write_timeout, @connect_timeout)
         begin
           exchange.start

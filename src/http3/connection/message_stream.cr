@@ -327,8 +327,15 @@ module HTTP3
 
     private def check_writable : Nil
       @write_mutex.synchronize do
-        raise IO::Error.new("Stream frame was interrupted") if @write_broken || @finishing
+        raise_interrupted if @write_broken || @finishing
       end
+    end
+
+    # Prefers to say what the peer, or the connection, did.
+    private def raise_interrupted : NoReturn
+      @stream.stop_code.try { |code| raise QUIC::StopSending.new(code) }
+      @connection.session.close_reason.try { |reason| raise QUIC::ConnectionError.new(reason) }
+      raise IO::Error.new("Stream frame was interrupted")
     end
 
     private def write_data(buffer, content) : Nil
@@ -342,7 +349,7 @@ module HTTP3
     private def write_frame_bytes(head : Bytes, tail : Bytes) : Nil
       total = head.size + tail.size
       start = @write_mutex.synchronize do
-        raise IO::Error.new("Stream frame was interrupted") if @write_broken || @finishing
+        raise_interrupted if @write_broken || @finishing
         pos = @stream.bytes_written
         @frame_start = pos
         @frame_end = pos + total
@@ -372,11 +379,15 @@ module HTTP3
       @write_broken || (written > @frame_start && written < @frame_end)
     end
 
+    private def unfinished_write? : Bool
+      incomplete_frame? || (@writing > 0 && @stream.bytes_written < @frame_end)
+    end
+
     # Ends what is sent.
     def finish : Nil
       should_reset = @write_mutex.synchronize do
         @finishing = true
-        if incomplete_frame? || @writing > 0
+        if unfinished_write?
           @write_broken = true
           true
         else
@@ -412,7 +423,7 @@ module HTTP3
       stop(ErrorCode::NoError) unless @phase.done?
       should_reset = @write_mutex.synchronize do
         @finishing = true
-        incomplete_frame? || @writing > 0
+        unfinished_write?
       end
       @stream.reset(ErrorCode::RequestCancelled.value) if should_reset
       @stream.close

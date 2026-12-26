@@ -586,4 +586,104 @@ describe "HTTP3 review regressions" do
       end
     end
   end
+
+  it "finishes idle shutdown when the last request ends while a stream ID is skipped (Round 3 M1)" do
+    config = HTTP3::Config.new
+    config.idle_timeout = 150.milliseconds
+    config.header_timeout = 200.milliseconds
+    app = handler do |context|
+      sleep 100.milliseconds if context.request.path == "/late"
+      context.response.print("ok")
+    end
+
+    with_server(app, config) do |port, server|
+      RawClient.open(port) do |client|
+        # Skip stream 0 and stream 4 initially; complete stream 8 so the connection
+        # goes idle with goaway_id = 12 while streams 0 and 4 are missing.
+        s0 = client.session.open_stream
+        s4 = client.session.open_stream
+        s8 = client.session.open_stream
+        enc = QPACK::Encoder.new
+        s8.write(Raw.frame(1, enc.encode(8_u64, QPACK::Headers.new([{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}]))))
+        s8.close_write
+        s8.gets_to_end
+        s8.close
+
+        conn = server.connections.first
+        eventually { !conn.@goaway_id.nil? }
+
+        # Now send a 100ms request on stream 4 (< goaway_id) during the missing-stream
+        # wait while stream 0 remains skipped; once stream 4 finishes, idle shutdown
+        # must wake up and close after header_timeout instead of hanging forever.
+        s4.write(Raw.frame(1, enc.encode(4_u64, QPACK::Headers.new([{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/late"}]))))
+        s4.close_write
+        s4.gets_to_end.should_not be_empty
+        s4.close
+
+        started = Time.instant
+        client.session.wait_closed(3.seconds)
+        (Time.instant - started).should be < 2.seconds
+        s0.close
+      end
+    end
+  end
+
+  it "closes immediately with QPACK_DECOMPRESSION_FAILED when a timed-out blocked section later fails (Round 3 L1)" do
+    config = HTTP3::Config.new
+    config.read_timeout = 150.milliseconds
+    app = handler do |context|
+      begin
+        context.request.body.try(&.gets_to_end)
+      rescue IO::TimeoutError
+      end
+      sleep 2.seconds
+      context.response.print("ok")
+    end
+
+    with_server(app, config) do |port|
+      RawClient.open(port) do |client|
+        enc = QPACK::Encoder.new
+        s0 = client.session.open_stream
+        head = enc.encode(0_u64, QPACK::Headers.new([{":method", "POST"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}]))
+        # Send HEADERS, DATA, then a blocked malformed trailer section (RIC=1, invalid static index 99).
+        s0.write(Raw.frame(1, head))
+        s0.write(Raw.frame(0, "hi".to_slice))
+        s0.write(Raw.frame(1, Bytes[0x02, 0x00, 0xff, 0x24]))
+        s0.close_write
+
+        # Wait for the handler's trailer read to time out.
+        sleep 250.milliseconds
+        # Now send the QPACK encoder insert that unblocks the malformed trailer section.
+        qenc = client.session.open_stream(:unidirectional)
+        qenc.write(Bytes[0x02, 0x3f, 0xe1, 0x1f, 0x41, 0x61, 0x01, 0x31])
+        reason = client.session.wait_closed(2.seconds)
+        reason.code.should eq HTTP3::ErrorCode::QpackDecompressionFailed.value
+        s0.close
+        qenc.close
+      end
+    end
+  end
+
+  it "reports QUIC::StopSending instead of generic error on writes after an interrupted frame (Round 3 L2)" do
+    ext = TestConnectExtension.new
+    with_server(handler { }, extensions: {ext}) do |port|
+      client = new_client(port, extensions: {TestConnectExtension.new})
+      begin
+        tunnel = client.connection.connect("test-tunnel", authority: "127.0.0.1:#{port}", path: "/t")
+        tunnel.wait_accepted
+        server_tunnel = receive(ext.tunnels)
+        server_tunnel.stop_sending(HTTP3::ErrorCode::RequestCancelled)
+
+        # Wait for STOP_SENDING to arrive, then write until interrupted and verify the next write also raises StopSending.
+        eventually { !tunnel.@message.stream.stop_code.nil? }
+        expect_raises(QUIC::StopSending) { tunnel.write(Bytes.new(1024, 1_u8)) }
+        expect_raises(QUIC::StopSending) { tunnel.write(Bytes.new(16, 1_u8)) }
+        tunnel.close
+        server_tunnel.close
+      ensure
+        ext.release.close
+        client.close
+      end
+    end
+  end
 end

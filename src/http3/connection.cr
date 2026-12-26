@@ -278,10 +278,10 @@ module HTTP3
       @control_ended.close unless @mutex.synchronize { @peer_streams.includes?(StreamType::Control) }
       @decoder.close
       @datagrams.try(&.close)
-      drained = @mutex.synchronize { @drained.tap { @drained = nil } }
-      drained.try(&.close)
       # The session can be open still if something failed.
       close(ErrorCode::InternalError) unless closed?
+      drained = @mutex.synchronize { @drained.tap { @drained = nil } }
+      drained.try(&.close)
       return if @extensions.empty?
       reason = @session.wait_closed
       @extensions.each { |handler| notify(handler, &.connection_closed(reason)) }
@@ -322,7 +322,8 @@ module HTTP3
       drained = @mutex.synchronize do
         @active -= 1
         @last_active = Time.instant
-        next unless idle?
+        # Whoever waits looks again whether it is `idle?`.
+        next unless @active == 0
         channel = @drained
         @drained = nil
         channel
@@ -338,20 +339,21 @@ module HTTP3
     # Waits until there are no requests. Returns false if there still are after
     # *timeout* (or waits without a deadline if *timeout* is nil).
     protected def wait_drained(timeout : Time::Span?) : Bool
-      drained = @mutex.synchronize do
-        return true if idle?
-        @drained ||= Channel(Nil).new
-      end
-      if timeout
+      deadline = timeout.try { |span| Time.instant + span }
+      loop do
+        drained = @mutex.synchronize do
+          return true if idle? || closed?
+          @drained ||= Channel(Nil).new
+        end
+        unless deadline
+          drained.receive?
+          next
+        end
         select
         when drained.receive?
-          true
-        when timeout(timeout)
-          false
+        when timeout(Math.max(deadline - Time.instant, Time::Span::ZERO))
+          return false
         end
-      else
-        drained.receive?
-        true
       end
     end
 
@@ -581,8 +583,10 @@ module HTTP3
       raise ended(type) if size == 0
       instructions = buffer.to_slice[0, size]
       if type.qpack_encoder?
-        @decoder.process_encoder_instructions(instructions)
+        ready = @decoder.process_encoder_instructions(instructions)
         acknowledge
+        # Whoever waited for it may have given up.
+        ready.each { |section| section.error.as?(QPACK::DecompressionError).try { |error| raise error } }
       else
         @encoder.process_decoder_instructions(instructions)
       end
