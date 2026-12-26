@@ -292,6 +292,33 @@ describe HTTP3::Client do
     end
   end
 
+  it "gives the server all of #read_timeout after the request was sent" do
+    release = Channel(Nil).new
+    with_client(handler { |context|
+      context.request.body.try(&.skip_to_end)
+      context.request.path == "/never" ? release.receive? : sleep(400.milliseconds)
+      context.response << "done"
+    }) do |client|
+      body = ->(duration : Time::Span) do
+        ended = false
+        ProducerIO.new do
+          next Bytes.empty if ended
+          sleep duration
+          ended = true
+          Bytes.new(10)
+        end
+      end
+      client.read_timeout = 1.second
+      client.post("/", body: body.call(900.milliseconds)).body.should eq "done"
+      # But not more.
+      client.read_timeout = 200.milliseconds
+      started = Time.instant
+      expect_raises(IO::TimeoutError) { client.post("/never", body: body.call(100.milliseconds)) }
+      (Time.instant - started).should be >= 300.milliseconds
+      release.close
+    end
+  end
+
   it "decompresses gzip and deflate, unless told not to" do
     with_client(chain(HTTP::CompressHandler.new) { |context| context.response << "a" * 1000 }) do |client|
       response = client.get("/")

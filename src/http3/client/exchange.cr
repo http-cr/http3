@@ -98,10 +98,16 @@ module HTTP3
       private def start_upload(message) : Nil
         done = @upload = Channel(Nil).new
         # It is no use to wait for a response while the server waits for the request.
-        message.reader.patience = -> { !done.closed? }
+        ended_at = nil
+        message.reader.waiting_since = -> do
+          # Returns at once, but not before *ended_at* can be seen by all threads.
+          done.receive? if ended = done.closed?
+          (ended_at if ended) || Time.instant
+        end
         spawn(name: "HTTP3 upload") do
           upload(message)
         ensure
+          ended_at = Time.instant
           done.close
         end
       end

@@ -15,8 +15,8 @@ module HTTP3
     # How long to wait for anything.
     property timeout : Time::Span?
 
-    # If set, waiting goes on after `#timeout` while this returns true.
-    property patience : (-> Bool)?
+    # If set, `#timeout` does not begin before the time that this returns.
+    property waiting_since : (-> Time::Instant)?
 
     # The number that is being read, and how many of its bytes are missing.
     @number = 0_u64
@@ -107,14 +107,23 @@ module HTTP3
     end
 
     private def wait(&)
+      left = time_left
       loop do
-        @stream.read_timeout = time_left
+        @stream.read_timeout = left
         begin
           return yield
         rescue error : IO::TimeoutError
-          raise error unless @deadline.nil? && @patience.try(&.call)
+          left = extension
+          raise error unless left && left.positive?
         end
       end
+    end
+
+    # How much longer to wait after `#timeout`, because it began later.
+    private def extension : Time::Span?
+      return if @deadline
+      timeout, since = @timeout, @waiting_since
+      since.call + timeout - Time.instant if timeout && since
     end
 
     private def time_left : Time::Span?
