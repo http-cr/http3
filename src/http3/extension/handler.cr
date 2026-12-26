@@ -19,6 +19,12 @@ module HTTP3
         stream.close
       end
 
+      # What to close the connection with if one of the `Extension#frame_types` appears in
+      # a stream, but is not the first frame of it.
+      def misplaced_frame_error : ErrorCode | UInt64
+        ErrorCode::FrameUnexpected
+      end
+
       # See `Extension#hold_streams?`.
       #
       # :nodoc:

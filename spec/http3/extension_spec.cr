@@ -72,9 +72,19 @@ private class Neighbour < Toy
 end
 
 # Has a code of its own for frames in the wrong place.
-private class Strict < Picky
-  def misplaced_frame_error : HTTP3::ErrorCode | UInt64
-    0x5678_u64
+private class Strict < HTTP3::Extension
+  def frame_types : Enumerable(UInt64)
+    {Toy::FRAME_TYPE}
+  end
+
+  def attach(connection : HTTP3::Connection) : HTTP3::Extension::Handler
+    Handler.new
+  end
+
+  class Handler < HTTP3::Extension::Handler
+    def misplaced_frame_error : HTTP3::ErrorCode | UInt64
+      0x5678_u64
+    end
   end
 end
 

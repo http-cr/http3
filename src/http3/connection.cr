@@ -36,7 +36,6 @@ module HTTP3
     @stream_handlers = {} of UInt64 => Extension::Handler
     @frame_handlers = {} of UInt64 => Extension::Handler
     @protocol_handlers = {} of String => Extension::Handler
-    @misplaced_frame_errors = {} of UInt64 => ErrorCode | UInt64
     # Nil if datagrams are not enabled.
     @datagrams : DatagramRouter?
     # Streams of the peer with instructions for compressing headers. `#run` reads them.
@@ -217,10 +216,7 @@ module HTTP3
         @hold_streams ||= extension.hold_streams?
         @extensions << handler
         extension.stream_types.each { |type| @stream_handlers[type] = handler }
-        extension.frame_types.each do |type|
-          @frame_handlers[type] = handler
-          @misplaced_frame_errors[type] = extension.misplaced_frame_error
-        end
+        extension.frame_types.each { |type| @frame_handlers[type] = handler }
         extension.protocols.each { |protocol| @protocol_handlers[protocol] = handler }
       end
       ready
@@ -430,7 +426,7 @@ module HTTP3
     #
     # :nodoc:
     def misplaced_frame_error?(type : UInt64) : ErrorCode | UInt64 | Nil
-      @misplaced_frame_errors[type]?
+      @frame_handlers[type]?.try(&.misplaced_frame_error)
     end
 
     # Gives a stream to an extension.

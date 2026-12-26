@@ -31,7 +31,7 @@ dependencies:
 
 Requires Crystal 1.22.1 or later, Linux or macOS. `shards install` uses the system's
 OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise, which
-needs a C compiler, CMake and Perl. See the
+needs a C compiler, CMake, patch and Perl. See the
 [ngtcp2 shard](https://github.com/http-cr/ngtcp2#installation) for details.
 
 ## Usage
@@ -318,9 +318,9 @@ them:
 Fiber::ExecutionContext.default.resize(System.cpu_count.to_i)
 ```
 
-On x86-64 Linux, set the environment variable `GC_MAXIMUM_HEAP_SIZE` for servers, for
-example to `4G`: without a limit, the garbage collector of Crystal 1.22 can get stuck
-when a program that has had thousands of fibers allocates a large body in one piece. See
+Set the environment variable `GC_MAXIMUM_HEAP_SIZE` for servers, for example to `4G`:
+without a limit, the garbage collector of Crystal 1.22 can get stuck when a program that
+has had thousands of fibers allocates a body of 8 megabytes or more in one piece. See
 [quic](https://github.com/http-cr/quic#concurrency).
 
 ## Limitations
