@@ -19,7 +19,9 @@ tcp, udp = {1, 2}.map do
 end
 handler = HTTP::Server.build_middleware([HTTP3::AltSvcHandler.new(port), HTTP::CompressHandler.new, Service.new] of HTTP::Handler)
 
-http3 = HTTP3::Server.new(udp, handler, extensions: {Service::Echo.new})
+config = HTTP3::Config.new
+config.early_data = true
+http3 = HTTP3::Server.new(udp, handler, config: config, extensions: {Service::Echo.new})
 http3.bind(host, port)
 server = HTTP::Server.new(handler)
 server.bind_tls(host, port, tcp)

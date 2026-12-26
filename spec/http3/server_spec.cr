@@ -536,10 +536,4 @@ describe HTTP3::Server do
     session.close
     server.close
   end
-
-  it "rejects configurations that do not work" do
-    config = HTTP3::Config.new
-    config.quic.early_data = true
-    expect_raises(ArgumentError, "Early data") { HTTP3::Server.new(Fixtures.server_context, handler { }, config: config) }
-  end
 end

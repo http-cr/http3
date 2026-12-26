@@ -15,6 +15,7 @@ and [qpack](https://github.com/http-cr/qpack).
 - Priorities (RFC 9218) that decide what is sent first, and responses that share the
   connection if the client has none
 - Graceful shutdown that does not lose requests
+- Early data (0-RTT, RFC 8470) for safe requests, if both sides turn it on
 - Limits for what a peer can make this side hold or wait for
 - Extended CONNECT (RFC 9220), HTTP datagrams and capsules (RFC 9297), and other
   hooks for protocols on top of HTTP/3, like WebTransport
@@ -218,6 +219,39 @@ hold no more than `memory_limit`, 512 MB by default, apart from a few KB per str
 when that is used up, connections that hold much get slower. See
 [quic](https://github.com/http-cr/quic#memory) for how this works.
 
+### Early data
+
+When a client comes back, it can send requests in its very first packet (0-RTT), which
+saves a round trip. This is off by default, because **an attacker who records such a
+packet can send it again**: they do not get to see the answer, but the server handles the
+request twice. A server has to allow it:
+
+```crystal
+config = HTTP3::Config.new
+config.early_data = true
+
+server = HTTP3::Server.new(OpenSSL::SSL::Context::Server.new, config: config) do |context|
+  request = context.request.as(HTTP3::Server::Request)
+  # Only a GET request, but it must not count twice.
+  request.wait_established if request.path == "/vote"
+  context.response.print "Hello"
+end
+```
+
+* Only requests whose method is safe (`GET`, `HEAD`, `OPTIONS` and `TRACE`) are handled at
+  once. All others, and extensions like WebTransport, wait until the handshake is
+  complete, which proves that they are no replay. Nothing is lost by that.
+* So turn it on only if handling a safe request twice does no harm. Handlers for which that
+  is not so can call `Server::Request#wait_established`, as above, or answer with status 425
+  (Too Early). `Server::Request#early_data?` tells whether the request could be a replay.
+* OpenSSL accepts the early data of each ticket only once, but that does not help if
+  several processes have the same ticket keys, or after a restart.
+* Proxies should tell the next server about such requests with the header `Early-Data: 1`.
+
+`HTTP3::Client` has the same setting. It then uses early data for safe requests without a
+body, when it has to connect to the server again. If the server rejects early data, or
+answers with status 425, the client sends the request again by itself.
+
 ### Extensions
 
 An `HTTP3::Extension` can announce settings, accept extended CONNECT requests, send and
@@ -293,7 +327,6 @@ when a program that has had thousands of fibers allocates a large body in one pi
 
 - No server push. Browsers have dropped it. The client does not allow it, as is its
   right, and `103 Early Hints` does most of what it was for.
-- No early data (0-RTT) for requests.
 - No `ORIGIN` frames, and no connections shared by several hosts in the client.
 - No HTTP/1.1 upgrades, and no WebSockets over HTTP/3 (RFC 9220); the latter could be an
   extension.

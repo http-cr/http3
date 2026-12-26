@@ -7,11 +7,10 @@
 # SERVER is the compiled tools/server.cr. $H3SPEC is the h3spec to use; without it,
 # version 0.1.15 is downloaded. Fails unless all cases, and at least $CASES, pass.
 #
-# One is skipped: it is about 0-RTT, which HTTP3::Server does not support.
 set -euo pipefail
 
 VERSION=0.1.15
-CASES=85
+CASES=86
 
 [ $# -ge 1 ] || { echo "usage: tools/h3spec.sh SERVER [PORT]" >&2; exit 2; }
 server="$1" port="${2:-23110}"
@@ -50,8 +49,7 @@ if ! grep -q '^READY' "$work/server.log"; then
 fi
 
 status=0
-"$h3spec" --no-validate --timeout=5000 \
-  --skip="CRYPTO in 0-RTT" 127.0.0.1 "$port" | tee "$work/result" || status=$?
+"$h3spec" --no-validate --timeout=5000 127.0.0.1 "$port" | tee "$work/result" || status=$?
 # It colors its output if it believes that the terminal can do that, as in CI.
 count="$(sed -E $'s/\x1b\\[[0-9;]*m//g' "$work/result" | sed -nE 's/^([0-9]+) examples?, 0 failures$/\1/p')"
 if [ "$status" -ne 0 ] || [ "${count:-0}" -lt "$CASES" ] || ! kill -0 "$pid"; then

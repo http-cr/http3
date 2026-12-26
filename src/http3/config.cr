@@ -24,8 +24,33 @@ module HTTP3
     # idle; see `#idle_timeout` for ending them.
     #
     # `datagrams` depends on whether an `Extension` needs them, whatever is set
-    # here, and `early_data` is not supported.
+    # here. So does `early_data_context` on the settings of HTTP/3. `early_data` is the
+    # same as `#early_data?`.
     getter quic : QUIC::Config
+
+    # Whether to use early data (0-RTT), which saves a round trip when a client comes
+    # back. Off by default, because **an attacker can record such requests and send
+    # them again**. They cannot read the answer, but the request is handled twice. Both
+    # sides have to turn it on.
+    #
+    # A server handles requests that arrive as early data at once only if their method
+    # is safe (`GET`, `HEAD`, `OPTIONS` or `TRACE`), so that handling them twice should do
+    # no harm. Others wait until the handshake is complete, which proves that they are no
+    # replay. If a safe request does something that must not be repeated, its handler can
+    # do the same with `Server::Request#wait_established`, or answer with status 425 (Too
+    # Early, RFC 8470).
+    #
+    # A `Client` sends requests as early data if their method is safe and they have no
+    # body, when it connects to a server again. It sends them again by itself if the
+    # server rejects early data, or answers with status 425.
+    def early_data? : Bool
+      @quic.early_data?
+    end
+
+    # :ditto:
+    def early_data=(value : Bool)
+      @quic.early_data = value
+    end
 
     # The largest headers to accept: the sum of the sizes of all names and
     # values, and 32 bytes for each (RFC 9114 section 4.2.2). Servers answer

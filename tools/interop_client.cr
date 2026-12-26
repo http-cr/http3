@@ -15,7 +15,9 @@ class InteropClient
   def initialize(host, port, authority)
     tls = OpenSSL::SSL::Context::Client.new
     tls.ca_certificates = authority
-    @client = HTTP3::Client.new(host, port, tls, extensions: {Service::Echo.new})
+    config = HTTP3::Config.new
+    config.early_data = true
+    @client = HTTP3::Client.new(host, port, tls, config: config, extensions: {Service::Echo.new})
     @client.connect_timeout = @client.read_timeout = @client.write_timeout = 30.seconds
   end
 
@@ -45,6 +47,16 @@ class InteropClient
     end
     check "100 requests at a time", results.all?
     tunnel
+    early_data
+  end
+
+  # Connects again, with requests in the first packets.
+  private def early_data : Nil
+    @client.connection.session.wait_session_ticket(10.seconds)
+    @client.close
+    early = headers(1)
+    check "early data", early && @client.connection.session.early_data_status.accepted?
+    check "requests after that", headers(2) && @client.post("/echo", body: "hello").body == "hello"
   end
 
   private def headers(index) : Bool

@@ -7,17 +7,32 @@ module HTTP3
     @ready = Channel(Nil).new
     @slots : Slots
 
+    # Closed when requests need not be early data, and this side of the connection is set
+    # up for them.
+    @settled = Channel(Nil).new
+    # For early data: what the server announced in the connection before.
+    @remembered : Settings?
+
     # :nodoc:
-    def initialize(session, config, settings)
-      super
+    #
+    # With *remembered*, the handshake may not be complete, and everything sent until
+    # then is early data.
+    def initialize(session, config, settings, @remembered = nil)
+      super(session, config, settings)
       @slots = Slots.new(config.max_concurrent_requests)
+      if @remembered
+        spawn(name: "HTTP3 early data") { settle(settings) }
+      else
+        @settled.close
+      end
     end
 
     # :nodoc:
     #
     # Creates a connection that handles what the server does in a fiber.
-    def self.start(session : QUIC::Session, config : Config, settings : Settings, extensions : Enumerable(Extension)) : self
-      connection = new(session, config, settings)
+    def self.start(session : QUIC::Session, config : Config, settings : Settings, extensions : Enumerable(Extension),
+                   remembered : Settings? = nil) : self
+      connection = new(session, config, settings, remembered)
       spawn(name: "HTTP3 connection") do
         connection.run(extensions)
       rescue error
@@ -25,6 +40,68 @@ module HTTP3
       end
       connection.wait_ready
       connection
+    end
+
+    # Waits until it is known what became of early data. If the server rejected it, the
+    # streams that were opened so far are gone, including those for control.
+    private def settle(settings) : Nil
+      @session.wait_established
+      # Some may have been opened right after that.
+      @control = Connection.open_control(@session, @config, settings) if @control.rejected?
+      @encoder_stream = Connection.open(@session, @config, StreamType::QpackEncoder) if @encoder_stream.rejected?
+      @decoder_stream = Connection.open(@session, @config, StreamType::QpackDecoder) if @decoder_stream.rejected?
+    rescue QUIC::ConnectionError
+      # Whoever waits looks for that.
+    rescue error : IO::TimeoutError
+      close(ErrorCode::GeneralProtocolError, error.message || "")
+    ensure
+      @settled.close
+    end
+
+    # Whether what is sent from now on is not early data.
+    #
+    # :nodoc:
+    def settled? : Bool
+      @settled.closed?
+    end
+
+    # Waits until then. Raises `IO::TimeoutError` after *timeout*, and
+    # `QUIC::ConnectionError` if there is no connection.
+    #
+    # :nodoc:
+    def wait_settled(timeout : Time::Span?) : Nil
+      return if settled?
+      if timeout
+        select
+        when @settled.receive?
+        when timeout(Math.max(timeout, Time::Span::ZERO))
+          raise IO::TimeoutError.new("Connect timed out")
+        end
+      else
+        @settled.receive?
+      end
+      @session.close_reason.try { |reason| raise QUIC::ConnectionError.new(reason) }
+    end
+
+    # Headers are compressed only from then on, so instructions for that never are early
+    # data.
+    private def apply(settings) : Nil
+      @settled.receive?
+      if (remembered = @remembered) && @session.early_data_status.accepted?
+        settings.check_kept(remembered)
+      end
+      super
+    end
+
+    private def known_settings? : Settings?
+      peer_settings? || @remembered
+    end
+
+    # Same as `Connection#open_stream`. Never sends early data.
+    def open_stream(kind : QUIC::StreamKind, type : UInt64, *, timeout : Time::Span? = nil) : QUIC::Stream
+      deadline = Time.instant + timeout if timeout
+      wait_settled(timeout)
+      super(kind, type, timeout: deadline.try { |limit| Math.max(limit - Time.instant, Time::Span::ZERO) })
     end
 
     # Waits until extensions are attached.
@@ -68,6 +145,7 @@ module HTTP3
     def connect(protocol : String, *, authority : String, path : String, scheme : String = "https",
                 headers : HTTP::Headers = HTTP::Headers.new, check_settings : Bool = true,
                 timeout : Time::Span = config.header_timeout) : Tunnel
+      wait_settled(timeout)
       raise Error.new("The server does not support extended CONNECT") if check_settings && !peer_settings.connect_protocol?
       head = RequestHead.new("CONNECT", authority: authority, path: path, scheme: scheme, protocol: protocol, headers: headers)
       message = open_request(timeout) || raise Error.new("The connection is going away")
@@ -122,7 +200,8 @@ module HTTP3
     end
 
     private def finish_request(message) : Nil
-      @mutex.synchronize { @requests.delete(message.id) }
+      # After early data was rejected, there can be another one with the same ID.
+      @mutex.synchronize { @requests.delete(message.id) if @requests[message.id]?.same?(message) }
       finish_leaving
     end
 

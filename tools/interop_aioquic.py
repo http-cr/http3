@@ -100,11 +100,14 @@ async def run_server(args: argparse.Namespace) -> None:
         is_client=False, alpn_protocols=H3_ALPN, max_datagram_frame_size=65535
     )
     configuration.load_cert_chain(args.certificate, args.key)
+    tickets = {}
     await serve(
         args.host,
         args.port,
         configuration=configuration,
         create_protocol=ServerProtocol,
+        session_ticket_fetcher=lambda label: tickets.pop(label, None),
+        session_ticket_handler=lambda ticket: tickets.update({ticket.ticket: ticket}),
     )
     print("READY", flush=True)
     await asyncio.Event().wait()
@@ -198,11 +201,13 @@ async def run_client(args: argparse.Namespace) -> None:
         server_name="localhost",
     )
     configuration.load_verify_locations(args.ca_certificate)
+    tickets = []
     async with connect(
         args.host,
         args.port,
         configuration=configuration,
         create_protocol=ClientProtocol,
+        session_ticket_handler=tickets.append,
     ) as client:
         response = await client.request(b"GET", "/bytes/5")
         check("GET", response.headers[0][b":status"] == b"200" and len(response.body) == 5)
@@ -245,6 +250,21 @@ async def run_client(args: argparse.Namespace) -> None:
         client.transmit()
         await client.wait_for(lambda: tunnel.ended)
         check("end of the tunnel", tunnel.reset is None)
+
+    # Connects again, with requests in the first packets.
+    configuration.session_ticket = tickets[-1]
+    async with connect(
+        args.host,
+        args.port,
+        configuration=configuration,
+        create_protocol=ClientProtocol,
+        wait_connected=False,
+    ) as client:
+        early, late = await asyncio.gather(
+            request_headers(client, 1), client.request(b"POST", "/echo", body=b"hello")
+        )
+        check("early data", early and client._quic.tls.early_data_accepted)
+        check("other requests in early data", late.body == b"hello")
     print("PASSED", flush=True)
 
 

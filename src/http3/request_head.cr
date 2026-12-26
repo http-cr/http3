@@ -84,6 +84,16 @@ module HTTP3
       fields
     end
 
+    # Whether handling the request twice should do no harm (RFC 9110 section 9.2.1).
+    def safe? : Bool
+      RequestHead.safe?(@method)
+    end
+
+    # :nodoc:
+    def self.safe?(method : String) : Bool
+      method.in?("GET", "HEAD", "OPTIONS", "TRACE")
+    end
+
     # The size of the body, if the client announced it.
     def content_length : UInt64?
       Fields.content_length(@headers)

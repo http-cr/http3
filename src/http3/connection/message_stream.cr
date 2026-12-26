@@ -263,7 +263,8 @@ module HTTP3
 
     private def cancel_decoding : Nil
       return if @phase.done? || @decoding_cancelled.swap(true)
-      @connection.cancel_decoding(id)
+      # After early data was rejected, the ID can be that of another request.
+      @connection.cancel_decoding(id) unless @stream.rejected?
     end
 
     # Sends headers, and *content* right after them.
@@ -281,7 +282,7 @@ module HTTP3
           @head_sent = true
         elsif !@head_sent
           # Nobody will ever acknowledge it.
-          @connection.cancel_encoding(id)
+          @connection.cancel_encoding(id) unless @stream.rejected?
         end
       end
     end

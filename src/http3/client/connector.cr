@@ -21,6 +21,9 @@ module HTTP3
       @mutex = Sync::Mutex.new
       @connection : ClientConnection?
       @attempt : Attempt?
+      # What early data of the next connection needs: a ticket, and what the server
+      # announced in the connection that the ticket is from.
+      @resumption : {QUIC::SessionTicket, Settings}?
 
       def initialize(@client : QUIC::Client, @host : String, @port : Int32, @config : Config, @settings : Settings,
                      @extensions : Array(Extension))
@@ -28,14 +31,23 @@ module HTTP3
 
       # Raises `IO::TimeoutError` after *timeout*, and otherwise what prevents the
       # connection.
-      def connection(timeout : Time::Span?) : ClientConnection
+      #
+      # With *early*, the handshake may not be complete, so that a request can be sent as
+      # early data. See `ClientConnection#wait_settled`.
+      def connection(timeout : Time::Span?, *, early : Bool = false) : ClientConnection
         deadline = Time.instant + timeout if timeout
+        connection = provide(deadline, early)
+        connection.wait_settled(deadline.try(&.-(Time.instant))) unless early
+        connection
+      end
+
+      private def provide(deadline, early) : ClientConnection
         attempt = @mutex.synchronize do
           if (connection = @connection) && !connection.going_away?
             return connection
           end
-          @connection = nil
-          @attempt ||= start
+          forget_connection
+          @attempt ||= start(early ? take_resumption : nil)
         end
         wait(attempt, deadline)
         case result = attempt.result
@@ -54,6 +66,22 @@ module HTTP3
         end
       end
 
+      # Called with the lock held.
+      private def forget_connection : Nil
+        return unless connection = @connection
+        @connection = nil
+        return unless @config.early_data?
+        ticket, settings = connection.session.session_ticket, connection.peer_settings?
+        @resumption = {ticket, settings} if ticket && settings && ticket.early_data?
+      end
+
+      # A ticket should be used once.
+      private def take_resumption
+        resumption = @resumption
+        @resumption = nil
+        resumption
+      end
+
       # Several fibers may raise it at the same time.
       private def copy(error : Exception) : Exception
         case error
@@ -63,10 +91,10 @@ module HTTP3
       end
 
       # In a fiber, so that those who wait can be woken.
-      private def start : Attempt
+      private def start(resumption) : Attempt
         attempt = Attempt.new
         spawn(name: "HTTP3 connect") do
-          complete(attempt, connect)
+          complete(attempt, resumption ? establish(*resumption) : connect)
         rescue error
           complete(attempt, error)
         end
@@ -97,10 +125,11 @@ module HTTP3
         end
       end
 
-      private def establish : ClientConnection
-        session = @client.connect(@host, @port)
+      # With a *ticket* the handshake need not be complete.
+      private def establish(ticket : QUIC::SessionTicket? = nil, remembered : Settings? = nil) : ClientConnection
+        session = @client.connect(@host, @port, ticket: ticket, early_data: !ticket.nil?)
         begin
-          ClientConnection.start(session, @config, @settings, @extensions)
+          ClientConnection.start(session, @config, @settings, @extensions, remembered)
         rescue error
           session.close(ErrorCode::InternalError.value)
           raise error
@@ -122,7 +151,8 @@ module HTTP3
       def close : Nil
         connection, attempt = @mutex.synchronize do
           state = {@connection, @attempt}
-          @connection = @attempt = nil
+          forget_connection
+          @attempt = nil
           state.tap { state[1].try(&.result=(Error.new("The client was closed"))) }
         end
         attempt.try(&.done.close)

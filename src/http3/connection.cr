@@ -55,13 +55,17 @@ module HTTP3
       @encoder = QPACK::Encoder.new(capacity: @config.encoder_table_capacity.to_u64)
       @decoder = QPACK::Decoder.new(@config.decoder_table_capacity.to_u64, @config.blocked_streams.to_u64,
         max_field_section_size: @config.max_header_size.to_u64)
-      @control = Connection.open(@session, @config, StreamType::Control) do |io|
-        payload = IO::Memory.new
-        local_settings.to_io(payload)
-        Connection.write_frame(io, FrameType::Settings, payload.to_slice)
-      end
+      @control = Connection.open_control(@session, @config, local_settings)
       @encoder_stream = Connection.open(@session, @config, StreamType::QpackEncoder)
       @decoder_stream = Connection.open(@session, @config, StreamType::QpackDecoder)
+    end
+
+    protected def self.open_control(session, config, settings) : QUIC::Stream
+      open(session, config, StreamType::Control) do |io|
+        payload = IO::Memory.new
+        settings.to_io(payload)
+        write_frame(io, FrameType::Settings, payload.to_slice)
+      end
     end
 
     # :nodoc:
@@ -93,14 +97,22 @@ module HTTP3
     end
 
     protected def self.open(session, config, type : StreamType, & : IO ->) : QUIC::Stream
+      buffer = IO::Memory.new
+      Varint.write(buffer, type.value)
+      yield buffer
+      loop do
+        return open(session, config, buffer.to_slice)
+      rescue QUIC::EarlyDataRejected
+        # Just now. It does not happen twice.
+      end
+    end
+
+    private def self.open(session, config, content : Bytes) : QUIC::Stream
       stream = session.open_stream(:unidirectional, timeout: config.header_timeout)
       # Everything else depends on them.
       stream.priority = QUIC::Priority.new(0)
       stream.write_timeout = config.header_timeout
-      buffer = IO::Memory.new
-      Varint.write(buffer, type.value)
-      yield buffer
-      stream.write(buffer.to_slice)
+      stream.write(content)
       stream
     end
 
@@ -128,6 +140,11 @@ module HTTP3
     # What the peer announced. Nil if that has not arrived yet.
     def peer_settings? : Settings?
       @mutex.synchronize { @peer_settings }
+    end
+
+    # What to go by until the settings of the peer arrive.
+    private def known_settings? : Settings?
+      peer_settings?
     end
 
     # Waits for the settings of the peer. Raises `IO::TimeoutError` if they do not
@@ -341,7 +358,7 @@ module HTTP3
     #
     # :nodoc:
     def encode(id : UInt64, fields : QPACK::Headers) : Bytes
-      if (limit = peer_settings?.try(&.max_field_section_size)) && (size = fields.field_section_size) > limit
+      if (limit = known_settings?.try(&.max_field_section_size)) && (size = fields.field_section_size) > limit
         raise Error.new("The peer accepts only #{limit} bytes of headers, not #{size}")
       end
       section = @encoder.encode(id, fields)
@@ -369,7 +386,7 @@ module HTTP3
 
     private def acknowledge : Nil
       write_critical { @decoder.write_instructions(@decoder_stream) }
-    rescue QUIC::ConnectionError
+    rescue QUIC::ConnectionError | QUIC::EarlyDataRejected
       # Nobody has to know any more. What was received still counts.
     end
 
@@ -418,6 +435,8 @@ module HTTP3
 
     # Gives a stream to an extension.
     protected def take_over(handler : Extension::Handler, type : UInt64, stream : QUIC::Stream) : Nil
+      # Extensions need not care about replays of early data.
+      @session.wait_established
       handler.accept_stream(type, stream)
     rescue error
       give_up(handler, stream, error)

@@ -52,15 +52,14 @@ module HTTP3
     # *context* has the certificate. It is changed for HTTP/3, so do not use it for
     # anything else, like HTTPS over TCP.
     #
-    # Raises `ArgumentError` if `QUIC::Config#early_data?` is set, which is not
-    # supported, or if extensions contradict each other.
+    # Raises `ArgumentError` if extensions contradict each other.
     def initialize(context : OpenSSL::SSL::Context::Server, handler : HTTP::Handler | HTTP::Handler::HandlerProc, *,
                    config : Config = Config.new, extensions : Enumerable(Extension) = [] of Extension)
       @config = config.dup
-      raise ArgumentError.new("Early data is not supported") if @config.quic.early_data?
       @extensions = extensions.map(&.as(Extension)).to_a
       @config.quic.datagrams = @extensions.any?(&.datagrams?)
       @settings = Connection.settings(@config, @extensions, server: true)
+      @config.quic.early_data_context = @settings.early_data_context
       @processor = RequestProcessor.new(handler, @config)
       @quic = QUIC::Server.new(context, @config.quic)
       @quic.handle(ALPN) { |session| handle(session) }

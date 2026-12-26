@@ -33,6 +33,31 @@ module HTTP3
         "HTTP/3"
       end
 
+      # Whether an attacker may have sent this request, which they recorded before. That is
+      # so if it arrived as early data (0-RTT), and until the handshake is complete; see
+      # `Config#early_data?`. Only requests whose method is safe are handled before.
+      #
+      # Who forwards such a request to another server should tell it with the header
+      # `Early-Data: 1`, and pass an answer with status 425 on (RFC 8470 section 5).
+      def early_data? : Bool
+        @message.stream.early_data? && !@connection.session.established?
+      end
+
+      # Waits until it is certain that this request is no replay. Returns at once if it was
+      # not sent as early data. Raises `QUIC::ConnectionError` if it turns out to be one, or
+      # if the connection fails for another reason.
+      #
+      # ```
+      # server = HTTP3::Server.new(OpenSSL::SSL::Context::Server.new) do |context|
+      #   request = context.request.as(HTTP3::Server::Request)
+      #   # A GET request, but counting it twice would be wrong.
+      #   request.wait_established if request.path == "/vote"
+      # end
+      # ```
+      def wait_established : Nil
+        @connection.session.wait_established
+      end
+
       # How urgent the response is to the client. If it did not say, responses take
       # turns (`Priority#incremental?`).
       def priority : Priority

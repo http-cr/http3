@@ -115,6 +115,8 @@ module HTTP3
         message.write_head(ResponseHead.new(:request_header_fields_too_large).to_fields)
         return message.finish
       end
+      # An attacker could send early data again.
+      @session.wait_established unless head.safe?
       message.stream.write_timeout = @config.write_timeout
       message.reader.timeout = @config.read_timeout
       prioritize(message, head)

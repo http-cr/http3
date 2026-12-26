@@ -19,6 +19,11 @@ module HTTP3
     # Settings of HTTP/2 that must not be used.
     private FORBIDDEN = {0x00_u64, 0x02_u64, 0x03_u64, 0x04_u64, 0x05_u64}
 
+    private QPACK_DECODER_STREAM_ERROR = 0x0202_u64
+
+    # Settings that a client applies to early data.
+    private REMEMBERED = {QPACK_MAX_TABLE_CAPACITY, MAX_FIELD_SECTION_SIZE, QPACK_BLOCKED_STREAMS, ENABLE_CONNECT_PROTOCOL, H3_DATAGRAM}
+
     # :nodoc:
     MAX_SIZE = 16_384
 
@@ -58,6 +63,40 @@ module HTTP3
         Varint.write(io, id)
         Varint.write(io, value)
       end
+    end
+
+    # :nodoc:
+    #
+    # What clients rely on when they send early data in the next connection.
+    def early_data_context : Bytes
+      io = IO::Memory.new
+      REMEMBERED.each do |id|
+        # Without a limit is something else than 0.
+        next unless value = @values[id]?
+        Varint.write(io, id)
+        Varint.write(io, value)
+      end
+      io.to_slice
+    end
+
+    # :nodoc:
+    #
+    # Raises `ConnectionError` if a server that accepted early data does not allow what
+    # it did in the connection before, when it announced *remembered* (RFC 9114 section
+    # 7.2.4.2, RFC 9204 section 3.2.3, RFC 9220 section 3, RFC 9297 section 2.1.1).
+    def check_kept(remembered : Settings) : Nil
+      capacity = remembered.qpack_max_table_capacity
+      if capacity > 0 && qpack_max_table_capacity != capacity
+        raise ConnectionError.new(QPACK_DECODER_STREAM_ERROR, "The capacity for compressing headers changed after early data")
+      end
+      raise ConnectionError.new(ErrorCode::SettingsError, "Settings were reduced after early data") if less_than?(remembered)
+    end
+
+    private def less_than?(other) : Bool
+      return true if other.connect_protocol? && !connect_protocol?
+      return true if other.datagrams? && !datagrams?
+      qpack_blocked_streams < other.qpack_blocked_streams ||
+        (max_field_section_size || UInt64::MAX) < (other.max_field_section_size || UInt64::MAX)
     end
 
     # The value of the setting *id*, or nil if it was not given.

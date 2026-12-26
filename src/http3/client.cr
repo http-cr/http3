@@ -41,6 +41,8 @@ module HTTP3
   #   or is closed.
   # * Requests ask the server to share the connection fairly among responses, with the
   #   header `Priority: i`. Set another one (see `Priority`) to change that.
+  # * With `Config#early_data?`, requests without side effects can be sent before the
+  #   handshake is complete, when the client connects again.
   # * Requests that the server has certainly not processed are sent again on a new
   #   connection, if their body can be read again.
   class Client < HTTP::Client
@@ -141,17 +143,25 @@ module HTTP3
       end
     end
 
+    # Whether *request* may be handled twice, because an attacker sends it again.
+    private def early_data?(request, body) : Bool
+      @config.early_data? && body.io.nil? && RequestHead.safe?(request.method)
+    end
+
     # Sends the request, and waits for the beginning of the response.
     private def start(request, decompress) : Exchange
       body = RequestBody.new(request)
       attempt = 0
       loop do
         attempt += 1
-        connection = self.connection
-        exchange = Exchange.new(connection, request, body, decompress, @read_timeout, @write_timeout)
+        early = attempt == 1 && early_data?(request, body)
+        connection = @connector.connection(@connect_timeout, early: early)
+        exchange = Exchange.new(connection, request, body, decompress, @read_timeout, @write_timeout, @connect_timeout)
         begin
           exchange.start
-          return exchange
+          return exchange unless exchange.too_early?
+          exchange.close
+          Log.debug { "Trying again after the handshake: #{request.method} #{request.resource}" }
         rescue error : IO::Error
           exchange.close
           # The next request should not have to wait, too.

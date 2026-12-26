@@ -20,6 +20,8 @@ module HTTP3
       # Why the body could not be sent, if that is not the server's fault.
       @upload_error : Exception?
       @closed = false
+      # Whether the request was sent as early data.
+      @early : Bool
       # When the server should have begun to acknowledge the request.
       @sent_at : Time::Instant?
 
@@ -34,7 +36,8 @@ module HTTP3
       end
 
       def initialize(@connection : ClientConnection, @request : HTTP::Request, @body : RequestBody, @decompress : Bool,
-                     @read_timeout : Time::Span?, @write_timeout : Time::Span?)
+                     @read_timeout : Time::Span?, @write_timeout : Time::Span?, @connect_timeout : Time::Span? = nil)
+        @early = !@connection.settled?
       end
 
       def response : Response
@@ -50,6 +53,7 @@ module HTTP3
         message.header_priority = Priority.parse(head.headers["Priority"])
         @sent_at = Time.instant
         send(message, head)
+        @connection.wait_settled(@connect_timeout) if @early
         receive_response(message)
       rescue error : IO::Error
         raise upload_error || error
@@ -59,6 +63,12 @@ module HTTP3
       def server_lost?(error : IO::Error) : Bool
         sent_at = @sent_at
         error.is_a?(IO::TimeoutError) && !sent_at.nil? && @connection.session.silent_since?(sent_at)
+      end
+
+      # Whether the server does not handle the request because it was sent as early data
+      # (RFC 8470 section 5.2). If it was early data for the caller too, that has to decide.
+      def too_early? : Bool
+        @early && response.status_code == 425 && !@request.headers.has_key?("Early-Data")
       end
 
       private def request_head : RequestHead
@@ -240,7 +250,7 @@ module HTTP3
         # Nothing was sent.
         return true unless message = @message
         return true if @connection.unprocessed?(message.id)
-        return true if rejected?(error)
+        return true if rejected?(error) || error.is_a?(QUIC::EarlyDataRejected)
         error.is_a?(QUIC::ConnectionError) && @request.replayable? && !error.reason.kind.local?
       end
 

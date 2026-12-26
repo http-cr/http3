@@ -47,4 +47,26 @@ describe HTTP3::Settings do
     error_code(Bytes[6]).should eq HTTP3::ErrorCode::FrameError.value
     error_code(Bytes[6, 0x40]).should eq HTTP3::ErrorCode::FrameError.value
   end
+
+  it "tells whether a server keeps what clients rely on for early data" do
+    before = HTTP3::Settings.new({0x01_u64 => 100_u64, 0x06_u64 => 1000_u64, 0x07_u64 => 5_u64, 0x08_u64 => 1_u64, 0x33_u64 => 1_u64, 0x99_u64 => 7_u64})
+    change = ->(id : UInt64, value : UInt64?) do
+      values = before.to_h
+      value ? (values[id] = value) : values.delete(id)
+      HTTP3::Settings.new(values)
+    end
+    # More is fine, and so is anything about unknown settings.
+    before.check_kept(before)
+    { {0x06, 1001}, {0x06, nil}, {0x07, 6}, {0x99, 0} }.each { |id, value| change.call(id.to_u64, value.try(&.to_u64)).check_kept(before) }
+    before.check_kept(HTTP3::Settings.new({0x06_u64 => 5_u64}))
+    { {0x01, 99}, {0x01, 101}, {0x01, nil} }.each do |id, value|
+      error = expect_raises(HTTP3::ConnectionError) { change.call(id.to_u64, value.try(&.to_u64)).check_kept(before) }
+      error.code.should eq 0x202
+    end
+    { {0x06, 999}, {0x07, 4}, {0x07, nil}, {0x08, nil}, {0x08, 0}, {0x33, nil} }.each do |id, value|
+      error = expect_raises(HTTP3::ConnectionError) { change.call(id.to_u64, value.try(&.to_u64)).check_kept(before) }
+      error.code.should eq HTTP3::ErrorCode::SettingsError.value
+    end
+    expect_raises(HTTP3::ConnectionError) { before.check_kept(HTTP3::Settings.new({0x01_u64 => 100_u64})) }
+  end
 end

@@ -52,13 +52,13 @@ run() {
   stop
 }
 
-run "Crystal client, aioquic server" 12 \
+run "Crystal client, aioquic server" 14 \
   "$python" "$aioquic" server 127.0.0.1 "$port" "$certificates/server.crt" "$certificates/server.key" -- \
   "$client" 127.0.0.1 "$port" "$certificates/ca.crt"
-run "aioquic client, Crystal server" 13 \
+run "aioquic client, Crystal server" 15 \
   "$server" 127.0.0.1 "$((port + 1))" "$certificates/server.crt" "$certificates/server.key" -- \
   "$python" "$aioquic" client 127.0.0.1 "$((port + 1))" "$certificates/ca.crt"
-run "Crystal client, Crystal server" 12 \
+run "Crystal client, Crystal server" 14 \
   "$server" 127.0.0.1 "$((port + 2))" "$certificates/server.crt" "$certificates/server.key" -- \
   "$client" 127.0.0.1 "$((port + 2))" "$certificates/ca.crt"
 echo "All interoperability tests passed"
