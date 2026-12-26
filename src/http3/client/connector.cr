@@ -21,6 +21,7 @@ module HTTP3
       @mutex = Sync::Mutex.new
       @connection : ClientConnection?
       @attempt : Attempt?
+      @close_generation = 0_u64
       # What early data of the next connection needs: a ticket, and what the server
       # announced in the connection that the ticket is from.
       @resumption : {QUIC::SessionTicket, Settings}?
@@ -148,8 +149,13 @@ module HTTP3
         result.close if result.is_a?(ClientConnection)
       end
 
+      def close_generation : UInt64
+        @mutex.synchronize { @close_generation }
+      end
+
       def close : Nil
         connection, attempt = @mutex.synchronize do
+          @close_generation += 1
           state = {@connection, @attempt}
           forget_connection
           @attempt = nil

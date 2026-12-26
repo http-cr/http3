@@ -151,6 +151,7 @@ module HTTP3
     # Sends the request, and waits for the beginning of the response.
     private def start(request, decompress) : Exchange
       body = RequestBody.new(request)
+      generation = @connector.close_generation
       attempt = 0
       loop do
         attempt += 1
@@ -166,7 +167,7 @@ module HTTP3
           exchange.close
           # The next request should not have to wait, too.
           connection.retire if exchange.server_lost?(error)
-          raise error unless attempt < MAX_ATTEMPTS && exchange.repeatable?(error) && body.rewind
+          raise error unless @connector.close_generation == generation && attempt < MAX_ATTEMPTS && exchange.repeatable?(error) && body.rewind
           # GOAWAY may be on its way.
           connection.retire if exchange.rejected?(error)
           Log.debug(exception: error) { "Trying again: #{request.method} #{request.resource}" }

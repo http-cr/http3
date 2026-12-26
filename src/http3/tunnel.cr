@@ -91,7 +91,7 @@ module HTTP3
       prepare
       size = @message.read(slice)
       check_end
-      @connection.close_datagrams(id) if size == 0
+      @connection.close_datagrams(id) if size == 0 && !slice.empty?
       size
     rescue error : QUIC::StreamReset
       @connection.close_datagrams(id)
@@ -100,7 +100,13 @@ module HTTP3
 
     def peek : Bytes
       prepare
-      @message.peek.tap { check_end }
+      data = @message.peek
+      check_end
+      @connection.close_datagrams(id) if data.empty?
+      data
+    rescue error : QUIC::StreamReset
+      @connection.close_datagrams(id)
+      raise error
     end
 
     private def prepare : Nil

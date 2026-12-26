@@ -412,7 +412,17 @@ module HTTP3
     #
     # :nodoc:
     def cancel_decoding(id : UInt64) : Nil
+      cancel_decoding_state(id)
+      flush_decoder_instructions
+    end
+
+    # :nodoc:
+    def cancel_decoding_state(id : UInt64) : Nil
       @decoder.cancel_stream(id)
+    end
+
+    # :nodoc:
+    def flush_decoder_instructions : Nil
       acknowledge
     end
 

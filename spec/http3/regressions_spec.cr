@@ -355,4 +355,235 @@ describe "HTTP3 review regressions" do
       end
     end
   end
+
+  it "keeps incoming datagrams open across a zero-length Tunnel#read (Round 2 H1)" do
+    ext = TestConnectExtension.new
+    with_server(handler { }, extensions: {ext}) do |port|
+      client = new_client(port, extensions: {TestConnectExtension.new})
+      begin
+        tunnel = client.connection.connect("test-tunnel", authority: "127.0.0.1:#{port}", path: "/d")
+        tunnel.wait_accepted
+        server_tunnel = receive(ext.tunnels)
+        server_tunnel << "abcdef"
+
+        # IO.copy with a limit triggers a final zero-length read on tunnel.
+        dst = IO::Memory.new
+        IO.copy(tunnel, dst, 3)
+        dst.to_s.should eq "abc"
+
+        server_tunnel.send_datagram("ping".to_slice)
+        tunnel.receive_datagram(LIMIT).should eq "ping".to_slice
+
+        tunnel.close
+        server_tunnel.close
+      ensure
+        ext.release.close
+        client.close
+      end
+    end
+  end
+
+  it "preserves already-sent tunnel data when a write fails with zero progress after close_write (Round 2 M1)" do
+    ext = TestConnectExtension.new
+    with_server(handler { }, extensions: {ext}) do |port|
+      client = new_client(port, extensions: {TestConnectExtension.new})
+      begin
+        tunnel = client.connection.connect("test-tunnel", authority: "127.0.0.1:#{port}", path: "/d")
+        tunnel.wait_accepted
+        server_tunnel = receive(ext.tunnels)
+
+        payload = Bytes.new(32_768, 0x5a_u8)
+        tunnel.write(payload)
+        tunnel.close_write
+        expect_raises(IO::Error) { tunnel.write(Bytes[1]) }
+        tunnel.close
+
+        received = server_tunnel.gets_to_end
+        received.bytesize.should eq payload.size
+        server_tunnel.close
+      ensure
+        ext.release.close
+        client.close
+      end
+    end
+  end
+
+  it "does not leak DatagramRouter stream log entries on failed or client requests (Round 2 M3 & L2)" do
+    server_router = HTTP3::DatagramRouter.new(16, early: true)
+    100.times do |i|
+      id = (i * 4).to_u64
+      server_router.close(id)
+    end
+    server_router.@streams.complete?.should be_true
+
+    client_router = HTTP3::DatagramRouter.new(16, early: false)
+    client_router.open(400_u64)
+    client_router.@streams.complete?.should be_true
+    client_router.close
+    server_router.close
+  end
+
+  it "does not let a skipped stream ID defeat server idle_timeout (Round 2 M4)" do
+    config = HTTP3::Config.new
+    config.idle_timeout = 150.milliseconds
+    config.header_timeout = 150.milliseconds
+    with_server(handler(&.response.print("ok")), config) do |port|
+      RawClient.open(port) do |client|
+        # Open stream 0 and stream 4, only send data on stream 4 so stream 0 is skipped.
+        s0 = client.session.open_stream
+        s4 = client.session.open_stream
+        headers = QPACK::Headers.new([{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}])
+        s4.write(Raw.frame(1, QPACK::Encoder.new.encode(4_u64, headers)))
+        s4.close_write
+        s4.gets_to_end
+        s4.close
+
+        started = Time.instant
+        client.session.wait_closed(3.seconds)
+        (Time.instant - started).should be < 2.seconds
+        s0.close
+      end
+    end
+  end
+
+  it "does not kill a draining connection on PRIORITY_UPDATE for a post-GOAWAY stream (Round 2 M5)" do
+    config = HTTP3::Config.new
+    config.quic.max_streams_bidi = 4
+    started = Channel(Nil).new
+    gate = Channel(Nil).new
+    app = handler do |context|
+      if context.request.path == "/hold"
+        started.send(nil)
+        gate.receive?
+      end
+      context.response.print("ok")
+    end
+
+    with_server(app, config) do |port, server|
+      RawClient.open(port) do |client|
+        enc = QPACK::Encoder.new
+        hold_req = client.session.open_stream
+        hold_req.write(Raw.frame(1, enc.encode(hold_req.id.to_u64, QPACK::Headers.new([{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/hold"}]))))
+        hold_req.close_write
+        receive(started)
+
+        conn = server.connections.first
+        spawn { conn.shutdown(5.seconds) }
+        eventually { !conn.@goaway_id.nil? }
+
+        # Open and let the server refuse several streams after GOAWAY, advancing
+        # the stream credit window beyond @streams.next_id + max_streams_bidi * 4.
+        5.times do
+          s = client.session.open_stream(timeout: LIMIT)
+          s.write(Raw.frame(1, enc.encode(s.id.to_u64, QPACK::Headers.new([{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/x"}]))))
+          s.close_write
+          expect_raises(QUIC::StreamReset) { s.gets_to_end }
+          s.close
+        end
+
+        next_stream = client.session.open_stream(timeout: LIMIT)
+        payload = IO::Memory.new
+        HTTP3::Varint.write(payload, next_stream.id.to_u64)
+        payload << "u=0"
+        client.control.write(Raw.frame(0xf0700, payload.to_slice))
+        next_stream.close
+
+        # The in-flight /hold request must still complete without H3_ID_ERROR.
+        gate.close
+        hold_req.gets_to_end.should_not be_empty
+        hold_req.close
+      end
+    end
+  end
+
+  it "does not send an increasing GOAWAY ID on overlapping shutdown calls (Round 2 M6)" do
+    started = Channel(Nil).new
+    gate = Channel(Nil).new
+    app = handler do |context|
+      started.send(nil)
+      gate.receive?
+      context.response.print("done")
+    end
+
+    with_server(app) do |port, server|
+      client = new_client(port)
+      begin
+        req = in_fiber { client.get("/slow").body }
+        receive(started)
+        conn = server.connections.first
+        s1 = in_fiber { conn.shutdown(5.seconds) }
+        eventually { !conn.@goaway_id.nil? }
+        # A second overlapping shutdown must not emit MAX_REQUEST_ID again.
+        s2 = in_fiber { conn.shutdown(5.seconds) }
+        sleep 30.milliseconds
+        gate.close
+        receive(req).should eq "done"
+        receive(s1)
+        receive(s2)
+      ensure
+        gate.close
+        client.close
+      end
+    end
+  end
+
+  it "does not reconnect a queued request when Client#close is called (Round 2 M7)" do
+    config = HTTP3::Config.new
+    config.quic.max_streams_bidi = 1
+    started = Channel(Nil).new
+    gate = Channel(Nil).new
+    app = handler do |context|
+      if context.request.path == "/slow"
+        started.send(nil)
+        gate.receive?
+      end
+      context.response.print("ok")
+    end
+
+    with_server(app, config) do |port|
+      client = new_client(port)
+      slow = in_fiber { client.get("/slow").body }
+      receive(started)
+      queued_err = Channel(Exception?).new(1)
+      spawn do
+        client.get("/queued")
+        queued_err.send(nil)
+      rescue ex
+        queued_err.send(ex)
+      end
+      sleep 30.milliseconds
+      client.close
+      gate.close
+      receive(queued_err).should be_a(IO::Error)
+      begin
+        receive(slow)
+      rescue IO::Error
+      end
+    end
+  end
+
+  it "sends QPACK Stream Cancellation if a request dies before its first frame type (Round 2 M8)" do
+    with_server(handler(&.response.print("ok"))) do |port|
+      RawClient.open(port) do |client|
+        req = client.session.open_stream
+        req.reset(HTTP3::ErrorCode::RequestCancelled.value)
+        req.close
+
+        # Wait for the QPACK decoder stream (stream type 0x03) and check for
+        # Stream Cancellation for stream 0 (0x40).
+        decoder_stream = nil
+        3.times do
+          s = client.session.accept_stream(LIMIT).should_not be_nil
+          next unless s.kind.unidirectional?
+          if HTTP3::Varint.read(s) == 0x03_u64
+            decoder_stream = s
+            break
+          end
+        end
+        ds = decoder_stream.should_not be_nil
+        ds.read_timeout = LIMIT
+        ds.read_byte.should eq 0x40_u8
+      end
+    end
+  end
 end

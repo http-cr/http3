@@ -67,11 +67,13 @@ module HTTP3
           queue.close
           return queue
         end
-        @streams.add(id)
+        @streams.add(id) if @early_allowed
         @queues[id] = queue
-        @early.reject! do |early_id, payload|
-          push(queue, payload) if early_id == id
-          early_id == id
+        if @early_allowed
+          @early.reject! do |early_id, payload|
+            push(queue, payload) if early_id == id
+            early_id == id
+          end
         end
         queue
       end
@@ -91,22 +93,29 @@ module HTTP3
     # Records that stream *id* will never accept datagrams, dropping any early ones
     # without allocating a queue.
     def ignore(id : UInt64) : Nil
-      @mutex.synchronize do
-        @streams.add(id)
-        @early.reject! do |early_id, _|
-          if early_id == id
-            @dropped += 1
-            true
-          else
-            false
-          end
-        end
-      end
+      return unless @early_allowed
+      @mutex.synchronize { forget_stream(id) }
     end
 
     # Forgets datagrams for the stream *id*, now and later.
     def close(id : UInt64) : Nil
-      @mutex.synchronize { @queues.delete(id) }.try(&.close)
+      queue = @mutex.synchronize do
+        forget_stream(id) if @early_allowed
+        @queues.delete(id)
+      end
+      queue.try(&.close)
+    end
+
+    private def forget_stream(id : UInt64) : Nil
+      @streams.add(id)
+      @early.reject! do |early_id, _|
+        if early_id == id
+          @dropped += 1
+          true
+        else
+          false
+        end
+      end
     end
 
     # Forgets all.

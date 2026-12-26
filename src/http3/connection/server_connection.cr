@@ -10,8 +10,11 @@ module HTTP3
 
     # The requests that have arrived.
     @streams = StreamLog.new
+    @max_stream_id_seen : UInt64?
     # The first request that will not be handled, as the client was told.
     @goaway_id : UInt64?
+    @shutdown_started = false
+    @goaway_sent = Channel(Nil).new
     @requests = {} of UInt64 => MessageStream
     @early_priorities = {} of UInt64 => Priority
     @client_goaway_id : UInt64?
@@ -32,6 +35,7 @@ module HTTP3
       id = stream.id.to_u64
       after_goaway = false
       accepted = @mutex.synchronize do
+        @max_stream_id_seen = Math.max(@max_stream_id_seen || 0_u64, id)
         if (goaway_id = @goaway_id) && id >= goaway_id
           next false if @frame_handlers.empty?
           after_goaway = true
@@ -55,35 +59,45 @@ module HTTP3
 
     # Clients may send the request again, whatever it is.
     private def refuse(stream) : Nil
+      id = stream.id.to_u64
       stream.reset(ErrorCode::RequestRejected.value)
       stream.stop_sending(ErrorCode::RequestRejected.value)
-      cancel_decoding(stream.id.to_u64)
+      cancel_decoding(id)
+      close_datagrams(id)
       stream.close
     end
 
     private def serve(stream, *, after_goaway : Bool = false) : Nil
       id = stream.id.to_u64
-      reader = FrameReader.new(stream)
-      reader.deadline = deadline = Time.instant + @config.header_timeout
-      type = reader.type?
-      handler = frame_handler?(type) if type
-      stream.release unless handler.try(&.holds_streams?)
-      if type && handler
-        ignore_datagrams(id)
-        stream.read_timeout = nil
-        return take_over(handler, type, stream)
+      message = nil
+      handler = nil
+      begin
+        reader = FrameReader.new(stream)
+        reader.deadline = deadline = Time.instant + @config.header_timeout
+        type = reader.type?
+        handler = frame_handler?(type) if type
+        stream.release unless handler.try(&.holds_streams?)
+        if type && handler
+          ignore_datagrams(id)
+          stream.read_timeout = nil
+          return take_over(handler, type, stream)
+        end
+        return refuse(stream) if after_goaway
+        message = MessageStream.new(self, stream, reader, type)
+        receive_request(message, deadline)
+      rescue error
+        cancel_decoding(id) unless message || handler
+        abandon(stream, error)
+      ensure
+        finish_serve(id, message)
       end
-      return refuse(stream) if after_goaway
-      message = MessageStream.new(self, stream, reader, type)
-      receive_request(message, deadline)
-    rescue error
-      abandon(stream, error)
-    ensure
-      close_datagrams(id) if id
-      if message
-        message.close
-        @mutex.synchronize { @requests.delete(message.id) }
-      end
+    end
+
+    private def finish_serve(id : UInt64, message : MessageStream?) : Nil
+      close_datagrams(id)
+      return unless message
+      message.close
+      @mutex.synchronize { @requests.delete(message.id) }
     end
 
     # Tells the client that there is no answer, unless it knows.
@@ -168,7 +182,9 @@ module HTTP3
       raise ConnectionError.new(ErrorCode::IdError, "PRIORITY_UPDATE for something that is no request") unless id % 4 == 0
       priority = Priority.parse(io.gets_to_end)
       @mutex.synchronize do
-        limit_id = @streams.next_id + @config.quic.max_streams_bidi.to_u64 * 4
+        next_seen = @max_stream_id_seen.try(&.+(4_u64)) || 0_u64
+        base_id = Math.max(@streams.next_id, next_seen)
+        limit_id = base_id + @config.quic.max_streams_bidi.to_u64 * 4
         raise ConnectionError.new(ErrorCode::IdError, "PRIORITY_UPDATE for stream #{id} beyond stream limit") if id >= limit_id
         if request = @requests[id]?
           request.updated_priority = priority
@@ -200,21 +216,67 @@ module HTTP3
     def shutdown(timeout : Time::Span?) : Nil
       deadline = timeout.try { |span| Time.instant + span }
       if (timeout.nil? || timeout.positive?) && !closed?
-        @extensions.each { |handler| notify(handler, &.going_away) }
-        @mutex.synchronize { @ending = true }
-        # The client may be about to send requests. Lets those pass that it sends
-        # before it knows.
-        write_control(:goaway, MAX_REQUEST_ID)
-        round_trip = @session.stats.try(&.smoothed_rtt) || Time::Span::ZERO
-        sleep (round_trip * 1.5).clamp(1.millisecond, 1.second)
-        id = @mutex.synchronize { @goaway_id = @streams.next_id }
-        write_control(:goaway, id)
-        wait_drained(deadline.try { |limit| left(limit) })
+        send_goaway_once(deadline)
+        wait_server_drained(deadline)
       end
       drain = deadline ? Math.min(left(deadline), @config.quic.drain_timeout) : @config.quic.drain_timeout
       @session.close(ErrorCode::NoError.value, drain: drain)
     rescue QUIC::ConnectionError
       # Over already.
+    end
+
+    private def send_goaway_once(deadline : Time::Instant?) : Nil
+      first = @mutex.synchronize do
+        next false if @shutdown_started
+        @shutdown_started = true
+        @ending = true
+        true
+      end
+      if first
+        begin
+          @extensions.each { |handler| notify(handler, &.going_away) }
+          # The client may be about to send requests. Lets those pass that it sends
+          # before it knows.
+          write_control(:goaway, MAX_REQUEST_ID)
+          round_trip = @session.stats.try(&.smoothed_rtt) || Time::Span::ZERO
+          sleep (round_trip * 1.5).clamp(1.millisecond, 1.second)
+          id = @mutex.synchronize { @goaway_id = @streams.next_id }
+          write_control(:goaway, id)
+        ensure
+          @goaway_sent.close
+        end
+      elsif deadline
+        select
+        when @goaway_sent.receive?
+        when timeout(left(deadline))
+        end
+      else
+        @goaway_sent.receive?
+      end
+    end
+
+    private def wait_server_drained(deadline : Time::Instant?) : Nil
+      return wait_drained(left(deadline)) if deadline
+      missing_deadline : Time::Instant? = nil
+      loop do
+        drained, active = @mutex.synchronize do
+          return if idle? || closed?
+          {@drained ||= Channel(Nil).new, @active}
+        end
+        if active > 0
+          missing_deadline = nil
+          drained.receive?
+        else
+          missing_deadline ||= Time.instant + @config.header_timeout
+          remaining = left(missing_deadline)
+          return if remaining <= Time::Span::ZERO
+          select
+          when drained.receive?
+          when timeout(remaining)
+            return if @mutex.synchronize { @active == 0 }
+          end
+        end
+      end
     end
 
     private def left(deadline) : Time::Span
