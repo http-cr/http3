@@ -28,12 +28,12 @@ module HTTP3
         check(headers, name, value)
         if name == "cookie"
           # Clients may split it for better compression.
-          cookies = cookies ? "#{cookies}; #{value}" : value
+          (cookies ||= [] of String) << value
         else
           headers.add(name, value)
         end
       end
-      headers["cookie"] = cookies if cookies
+      headers["cookie"] = cookies.join("; ") if cookies
       headers
     end
 

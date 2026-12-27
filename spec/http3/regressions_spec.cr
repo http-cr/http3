@@ -742,10 +742,70 @@ describe "HTTP3 review regressions" do
         started = Time.instant
         server_tunnel.send_datagram?("hi".to_slice).should be_false
         (Time.instant - started).should be < 200.milliseconds
+        # Once the connection closes, send_datagram? must raise instead of returning false forever.
+        client.session.close(0x100)
+        eventually { !server_tunnel.@connection.session.close_reason.nil? }
+        expect_raises(QUIC::ConnectionError) { server_tunnel.send_datagram?("hi".to_slice) }
         server_tunnel.close
         s0.close
       ensure
         ext.release.close
+      end
+    end
+  end
+
+  it "joins split cookie headers in linear time and preserves order" do
+    fields = QPACK::Headers.new
+    fields.add(":method", "GET")
+    fields.add(":scheme", "https")
+    fields.add(":authority", "example.com")
+    fields.add(":path", "/")
+    500.times { |i| fields.add("cookie", "k#{i}=v#{i}") }
+    headers = HTTP3::Fields.parse(fields) { |_, _| }
+    headers["cookie"].should start_with("k0=v0; k1=v1; ")
+    headers["cookie"].should end_with("; k499=v499")
+  end
+
+  it "resets the stream instead of leaking QPACK pins when a subsequent write_head times out with no progress" do
+    config = HTTP3::Config.new
+    config.quic.send_buffer_size = 2000
+    client_quic = QUIC::Config.new
+    client_quic.stream_window = 1000
+    client_quic.max_stream_window = 1000
+    timed_out = Channel(Bool).new(1)
+    app = handler do |context|
+      response = context.response.as(HTTP3::Server::Response)
+      message = context.request.as(HTTP3::Server::Request).@message
+      stream = message.stream
+      response.inform(:early_hints, HTTP::Headers{"x-first" => "a" * 20})
+      # Fill the remaining client stream window (1000) + server send buffer (2000) to the exact byte.
+      total = 1000 + 2000 - stream.bytes_written
+      stream.write_timeout = 5.seconds
+      stream.write(Raw.frame(0x21, Bytes.new(total - 3)))
+      sleep 50.milliseconds
+      stream.write_timeout = 50.milliseconds
+      before = stream.bytes_written
+      hit_timeout = false
+      begin
+        response.inform(:early_hints, HTTP::Headers{"x-first" => "a" * 20, "x-second" => "b" * 20})
+      rescue IO::TimeoutError
+        hit_timeout = stream.bytes_written == before && message.@write_broken
+      end
+      timed_out.send(hit_timeout)
+    end
+    with_server(app, config) do |port, server|
+      RawClient.open(port, control: Raw.settings({1 => 4096, 7 => 16}), config: client_quic) do |client|
+        decoder_stream = Raw.open(client.session, 3)
+        eventually { !server.connections.first?.try(&.peer_settings?).nil? }
+        s0 = client.send(Raw.get("/"))
+        receive(timed_out).should be_true
+        # Because the second write_head timed out after @head_sent, closing the response must reset the stream.
+        expect_raises(QUIC::StreamReset) { s0.gets_to_end }
+        # On receiving the stream reset, the peer sends QPACK Stream Cancellation and releases all pins.
+        decoder_stream.write(Bytes[0x40])
+        eventually { server.connections.first.@encoder.outstanding_section_count == 0 }
+        s0.close
+        decoder_stream.close
       end
     end
   end

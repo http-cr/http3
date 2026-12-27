@@ -221,7 +221,10 @@ module HTTP3
       check_open
       raise IO::Error.new("Closed stream") if @write_closed.get || @datagrams_ended.closed?
       raise QUIC::DatagramError.new("HTTP datagrams are not enabled on both sides") unless @datagrams
-      return unless settings = @connection.peer_settings?
+      unless settings = @connection.peer_settings?
+        @connection.session.close_reason.try { |reason| raise QUIC::ConnectionError.new(reason) }
+        return
+      end
       raise QUIC::DatagramError.new("HTTP datagrams are not enabled on both sides") unless settings.datagrams?
       encode_datagram(data)
     end

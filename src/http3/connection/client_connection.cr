@@ -147,10 +147,17 @@ module HTTP3
     def connect(protocol : String, *, authority : String, path : String, scheme : String = "https",
                 headers : HTTP::Headers = HTTP::Headers.new, check_settings : Bool = true,
                 timeout : Time::Span = config.header_timeout) : Tunnel
+      deadline = Time.instant + timeout
       wait_settled(timeout)
-      raise Error.new("The server does not support extended CONNECT") if check_settings && !peer_settings.connect_protocol?
+      if check_settings
+        remaining = deadline - Time.instant
+        raise IO::TimeoutError.new("The peer sent no settings") unless remaining.positive?
+        raise Error.new("The server does not support extended CONNECT") unless peer_settings(remaining).connect_protocol?
+      end
+      remaining = deadline - Time.instant
+      raise IO::TimeoutError.new("Timed out opening tunnel") unless remaining.positive?
       head = RequestHead.new("CONNECT", authority: authority, path: path, scheme: scheme, protocol: protocol, headers: headers)
-      message = open_request(timeout) || raise Error.new("The connection is going away")
+      message = open_request(remaining) || raise Error.new("The connection is going away")
       begin
         message.stream.priority = Priority.new(incremental: true).to_quic
         # Before the server can send any.

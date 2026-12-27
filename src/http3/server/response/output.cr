@@ -102,8 +102,15 @@ module HTTP3
           end
           slice = Bytes.empty if @bodiless
           if fields
-            @message.write_head(fields, slice)
+            # Mark headers sent before writing so a concurrent body read cannot
+            # emit 100 Continue while the initial HEADERS + DATA write blocks.
             response.headers_sent = true
+            begin
+              @message.write_head(fields, slice)
+            rescue error : HTTP3::Error
+              response.headers_sent = false if @message.stream.bytes_written == 0
+              raise error
+            end
           else
             @message.write(slice)
           end

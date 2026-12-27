@@ -249,7 +249,8 @@ module HTTP3
         raise error
       end
       begin
-        @connection.finish_decode(result, deadline || Time.instant + @connection.config.header_timeout)
+        qpack_timeout = @reader.timeout.try { |timeout| Math.min(timeout, @connection.config.header_timeout) } || @connection.config.header_timeout
+        @connection.finish_decode(result, deadline || Time.instant + qpack_timeout)
       rescue error : IO::TimeoutError
         # There is no second chance.
         @failure = error
