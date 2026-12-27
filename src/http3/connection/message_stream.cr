@@ -263,16 +263,14 @@ module HTTP3
       unless read_timeout = @reader.timeout
         return @connection.finish_decode(result, hard)
       end
+      # Like `FrameReader#wait`: the whole timeout from now, or longer if it began later.
+      wait_until = Math.min(Time.instant + read_timeout, hard)
       loop do
-        target = @reader.waiting_since.try { |since| since.call + read_timeout } || (Time.instant + read_timeout)
-        wait_until = Math.min(target, hard)
-        begin
-          return @connection.finish_decode(result, wait_until)
-        rescue error : IO::TimeoutError
-          # If an upload is still running, waiting_since advanced; keep waiting up to header_timeout.
-          next_target = @reader.waiting_since.try { |since| since.call + read_timeout }
-          raise error unless next_target && next_target > wait_until && Time.instant < hard
-        end
+        return @connection.finish_decode(result, wait_until)
+      rescue error : IO::TimeoutError
+        extended = @reader.waiting_since.try { |since| Math.min(since.call + read_timeout, hard) }
+        raise error unless extended && extended > Time.instant
+        wait_until = extended
       end
     end
 

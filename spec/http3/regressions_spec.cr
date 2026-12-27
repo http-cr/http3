@@ -845,4 +845,58 @@ describe "HTTP3 review regressions" do
       end
     end
   end
+
+  it "honors waiting_since for QPACK-blocked headers during slow uploads and after finished uploads" do
+    serve_blocked = ->(delay : Time::Span, trailers : Bool, before : QUIC::Stream ->) do
+      ->(session : QUIC::Session) do
+        enc = QPACK::Encoder.new(capacity: 4096)
+        enc.apply_settings(4096, 16)
+        ins = Raw.open(session, 2)
+        while stream = session.accept_stream
+          next unless stream.bidirectional?
+          before.call(stream)
+          fields = QPACK::Headers.new
+          fields.add(":status", "200") unless trailers
+          fields.add("x-custom", "value")
+          stream.write(Raw.frame(1, enc.encode(stream.id.to_u64, fields)))
+          stream.close_write
+          sleep delay
+          enc.write_instructions(ins)
+        end
+      end
+    end
+
+    # 1) Slow upload (800ms) with read_timeout=200ms and QPACK delay=400ms must succeed.
+    with_raw_server(serve_blocked.call(400.milliseconds, false, ->(_s : QUIC::Stream) { })) do |raw|
+      client = HTTP3::Client.new("127.0.0.1", raw.port, Fixtures.client_context)
+      client.read_timeout = 200.milliseconds
+      chunks = 0
+      slow_body = ProducerIO.new { (chunks += 1) > 4 ? Bytes.empty : (sleep 200.milliseconds; Bytes.new(512)) }
+      begin
+        client.post("/", body: slow_body).status.should eq HTTP::Status::OK
+      ensure
+        client.close
+      end
+    end
+
+    # 2) Finished POST upload followed by a 500ms streamed download and blocked trailers (50ms)
+    # with read_timeout=250ms must still give the trailers the full read_timeout from arrival.
+    post_download = ->(stream : QUIC::Stream) do
+      stream.read_timeout = LIMIT
+      stream.skip_to_end
+      stream.write(Raw.headers([{":status", "200"}]))
+      4.times { sleep 120.milliseconds; stream.write(Raw.data("x" * 64)) }
+    end
+    with_raw_server(serve_blocked.call(50.milliseconds, true, post_download)) do |raw|
+      client = HTTP3::Client.new("127.0.0.1", raw.port, Fixtures.client_context)
+      client.read_timeout = 250.milliseconds
+      begin
+        response = client.post("/", body: "0123456789" * 10_000)
+        response.status.should eq HTTP::Status::OK
+        response.body.bytesize.should eq 256
+      ensure
+        client.close
+      end
+    end
+  end
 end
