@@ -809,4 +809,40 @@ describe "HTTP3 review regressions" do
       end
     end
   end
+
+  it "responds with 500 rather than resetting when oversized final headers follow a 1xx response" do
+    app = handler do |context|
+      response = context.response.as(HTTP3::Server::Response)
+      response.inform(:early_hints, HTTP::Headers{"link" => "</a.css>; rel=preload"})
+      response.headers["x-huge"] = "x" * 20_000
+      response.print("body")
+    end
+    with_server(app) do |port|
+      client_config = HTTP3::Config.new
+      client_config.max_header_size = 4096
+      client = new_client(port, config: client_config)
+      begin
+        client.get("/").status.should eq HTTP::Status::INTERNAL_SERVER_ERROR
+      ensure
+        client.close
+      end
+    end
+  end
+
+  it "allows ClientConnection#connect with timeout: Time::Span.zero when settings are known" do
+    ext = TestConnectExtension.new
+    with_server(handler { }, extensions: {ext}) do |port|
+      client = new_client(port, extensions: {TestConnectExtension.new})
+      begin
+        conn = client.connection
+        conn.peer_settings
+        tunnel = conn.connect("test-tunnel", authority: "127.0.0.1:#{port}", path: "/z", timeout: Time::Span.zero)
+        tunnel.wait_accepted
+        tunnel.close
+      ensure
+        ext.release.close
+        client.close
+      end
+    end
+  end
 end

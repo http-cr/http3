@@ -104,11 +104,12 @@ module HTTP3
           if fields
             # Mark headers sent before writing so a concurrent body read cannot
             # emit 100 Continue while the initial HEADERS + DATA write blocks.
+            before = @message.stream.bytes_written
             response.headers_sent = true
             begin
               @message.write_head(fields, slice)
             rescue error : HTTP3::Error
-              response.headers_sent = false if @message.stream.bytes_written == 0
+              response.headers_sent = false if @message.stream.bytes_written == before
               raise error
             end
           else

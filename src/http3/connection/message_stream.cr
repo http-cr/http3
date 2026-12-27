@@ -249,12 +249,30 @@ module HTTP3
         raise error
       end
       begin
-        qpack_timeout = @reader.timeout.try { |timeout| Math.min(timeout, @connection.config.header_timeout) } || @connection.config.header_timeout
-        @connection.finish_decode(result, deadline || Time.instant + qpack_timeout)
+        finish_decode(result, deadline)
       rescue error : IO::TimeoutError
         # There is no second chance.
         @failure = error
         raise error
+      end
+    end
+
+    private def finish_decode(result : QPACK::Headers | QPACK::BlockedSection, deadline : Time::Instant?) : QPACK::Headers
+      return @connection.finish_decode(result, deadline) if deadline
+      hard = Time.instant + @connection.config.header_timeout
+      unless read_timeout = @reader.timeout
+        return @connection.finish_decode(result, hard)
+      end
+      loop do
+        target = @reader.waiting_since.try { |since| since.call + read_timeout } || (Time.instant + read_timeout)
+        wait_until = Math.min(target, hard)
+        begin
+          return @connection.finish_decode(result, wait_until)
+        rescue error : IO::TimeoutError
+          # If an upload is still running, waiting_since advanced; keep waiting up to header_timeout.
+          next_target = @reader.waiting_since.try { |since| since.call + read_timeout }
+          raise error unless next_target && next_target > wait_until && Time.instant < hard
+        end
       end
     end
 
