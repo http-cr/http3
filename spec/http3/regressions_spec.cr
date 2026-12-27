@@ -592,7 +592,8 @@ describe "HTTP3 review regressions" do
     config.idle_timeout = 150.milliseconds
     config.header_timeout = 200.milliseconds
     app = handler do |context|
-      sleep 100.milliseconds if context.request.path == "/late"
+      # Outlast header_timeout (200ms) so the server enters the active-request wait branch.
+      sleep 450.milliseconds if context.request.path == "/late"
       context.response.print("ok")
     end
 
@@ -612,9 +613,8 @@ describe "HTTP3 review regressions" do
         conn = server.connections.first
         eventually { !conn.@goaway_id.nil? }
 
-        # Now send a 100ms request on stream 4 (< goaway_id) during the missing-stream
-        # wait while stream 0 remains skipped; once stream 4 finishes, idle shutdown
-        # must wake up and close after header_timeout instead of hanging forever.
+        # Send a request on stream 4 (< goaway_id) that outlasts header_timeout while
+        # stream 0 stays skipped; once stream 4 ends, idle shutdown must wake and close.
         s4.write(Raw.frame(1, enc.encode(4_u64, QPACK::Headers.new([{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/late"}]))))
         s4.close_write
         s4.gets_to_end.should_not be_empty
@@ -630,11 +630,14 @@ describe "HTTP3 review regressions" do
 
   it "closes immediately with QPACK_DECOMPRESSION_FAILED when a timed-out blocked section later fails (Round 3 L1)" do
     config = HTTP3::Config.new
-    config.read_timeout = 150.milliseconds
+    # Blocked trailers wait on header_timeout, not read_timeout.
+    config.header_timeout = 150.milliseconds
+    timed_out = Channel(Nil).new(1)
     app = handler do |context|
       begin
         context.request.body.try(&.gets_to_end)
       rescue IO::TimeoutError
+        timed_out.send(nil)
       end
       sleep 2.seconds
       context.response.print("ok")
@@ -651,12 +654,14 @@ describe "HTTP3 review regressions" do
         s0.write(Raw.frame(1, Bytes[0x02, 0x00, 0xff, 0x24]))
         s0.close_write
 
-        # Wait for the handler's trailer read to time out.
-        sleep 250.milliseconds
+        # Wait until the handler's trailer read has actually timed out.
+        receive(timed_out)
         # Now send the QPACK encoder insert that unblocks the malformed trailer section.
         qenc = client.session.open_stream(:unidirectional)
         qenc.write(Bytes[0x02, 0x3f, 0xe1, 0x1f, 0x41, 0x61, 0x01, 0x31])
-        reason = client.session.wait_closed(2.seconds)
+        started = Time.instant
+        reason = client.session.wait_closed(1.second)
+        (Time.instant - started).should be < 500.milliseconds
         reason.code.should eq HTTP3::ErrorCode::QpackDecompressionFailed.value
         s0.close
         qenc.close
@@ -665,24 +670,82 @@ describe "HTTP3 review regressions" do
   end
 
   it "reports QUIC::StopSending instead of generic error on writes after an interrupted frame (Round 3 L2)" do
+    config = HTTP3::Config.new
+    config.quic.stream_window = 16_384
+    config.quic.max_stream_window = 16_384
+    config.quic.send_buffer_size = 16_384
     ext = TestConnectExtension.new
-    with_server(handler { }, extensions: {ext}) do |port|
-      client = new_client(port, extensions: {TestConnectExtension.new})
+    with_server(handler { }, config, extensions: {ext}) do |port|
+      client = new_client(port, config: config, extensions: {TestConnectExtension.new})
       begin
         tunnel = client.connection.connect("test-tunnel", authority: "127.0.0.1:#{port}", path: "/t")
         tunnel.wait_accepted
         server_tunnel = receive(ext.tunnels)
+
+        # Block a large write partway through a DATA frame, then interrupt with STOP_SENDING.
+        write_error = Channel(Exception?).new(1)
+        spawn do
+          begin
+            tunnel.write(Bytes.new(128_000, 1_u8))
+            write_error.send(nil)
+          rescue ex
+            write_error.send(ex)
+          end
+        end
+        eventually { tunnel.@message.stream.bytes_written > 0 }
         server_tunnel.stop_sending(HTTP3::ErrorCode::RequestCancelled)
 
-        # Wait for STOP_SENDING to arrive, then write until interrupted and verify the next write also raises StopSending.
-        eventually { !tunnel.@message.stream.stop_code.nil? }
-        expect_raises(QUIC::StopSending) { tunnel.write(Bytes.new(1024, 1_u8)) }
+        receive(write_error).should be_a(QUIC::StopSending)
         expect_raises(QUIC::StopSending) { tunnel.write(Bytes.new(16, 1_u8)) }
         tunnel.close
         server_tunnel.close
       ensure
         ext.release.close
         client.close
+      end
+    end
+  end
+
+  it "does not reconnect when Client#close races with a retry (Round 3 Low 1)" do
+    with_server(handler { }) do |port, server|
+      client = new_client(port)
+      begin
+        # Capture generation before close; a retry attempting to reconnect with the old generation must fail.
+        generation = client.@connector.@close_generation
+        client.close
+        expect_raises(HTTP3::Error, "closed") { client.@connector.connection(nil, generation: generation) }
+        server.connections.size.should eq 0
+      ensure
+        client.close
+      end
+    end
+  end
+
+  it "returns false from Tunnel#send_datagram? without waiting when peer SETTINGS have not arrived" do
+    config = HTTP3::Config.new
+    config.header_timeout = 1.second
+    ext = TestConnectExtension.new
+    with_server(handler { }, config, extensions: {ext}) do |port|
+      # Raw QUIC client sends extended CONNECT without opening a control stream / SETTINGS.
+      RawClient.open(port, control: nil) do |client|
+        enc = QPACK::Encoder.new
+        s0 = client.session.open_stream
+        headers = QPACK::Headers.new([
+          {":method", "CONNECT"},
+          {":protocol", "test-tunnel"},
+          {":scheme", "https"},
+          {":authority", "127.0.0.1:#{port}"},
+          {":path", "/t"},
+        ])
+        s0.write(Raw.frame(1, enc.encode(0_u64, headers)))
+        server_tunnel = receive(ext.tunnels)
+        started = Time.instant
+        server_tunnel.send_datagram?("hi".to_slice).should be_false
+        (Time.instant - started).should be < 200.milliseconds
+        server_tunnel.close
+        s0.close
+      ensure
+        ext.release.close
       end
     end
   end

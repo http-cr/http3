@@ -44,6 +44,11 @@ module HTTP3
 
     # How long to wait until the peer is ready to receive more. Nil, the default,
     # means forever.
+    #
+    # If `#write` times out partway through a frame, sending on the tunnel is
+    # permanently interrupted (later writes raise `IO::Error` and closing resets
+    # the stream). A timeout before any bytes of the frame were buffered can still
+    # be retried.
     def write_timeout : Time::Span?
       @message.stream.write_timeout
     end
@@ -123,6 +128,10 @@ module HTTP3
     end
 
     # Sends *slice*. Clients can do so before the server has accepted.
+    #
+    # If a write fails or times out partway through a frame, the tunnel cannot
+    # resume framing: later writes raise `IO::Error` (or the stream/connection
+    # error) and closing resets the stream.
     def write(slice : Bytes) : Nil
       check_open
       @message.write(slice)
@@ -192,9 +201,11 @@ module HTTP3
       raise IO::Error.new("Closed stream")
     end
 
-    # Same as `#send_datagram`, but returns false instead of waiting.
+    # Same as `#send_datagram`, but returns false instead of waiting (including
+    # while the peer's SETTINGS have not arrived yet).
     def send_datagram?(data : Bytes) : Bool
-      @connection.session.send_datagram?(datagram(data))
+      return false unless frame = datagram?(data)
+      @connection.session.send_datagram?(frame)
     end
 
     private def datagram(data) : Bytes
@@ -203,6 +214,19 @@ module HTTP3
       unless @datagrams && @connection.peer_settings.datagrams?
         raise QUIC::DatagramError.new("HTTP datagrams are not enabled on both sides")
       end
+      encode_datagram(data)
+    end
+
+    private def datagram?(data) : Bytes?
+      check_open
+      raise IO::Error.new("Closed stream") if @write_closed.get || @datagrams_ended.closed?
+      raise QUIC::DatagramError.new("HTTP datagrams are not enabled on both sides") unless @datagrams
+      return unless settings = @connection.peer_settings?
+      raise QUIC::DatagramError.new("HTTP datagrams are not enabled on both sides") unless settings.datagrams?
+      encode_datagram(data)
+    end
+
+    private def encode_datagram(data) : Bytes
       buffer = IO::Memory.new(data.size + 8)
       Varint.write(buffer, id // 4)
       buffer.write(data)

@@ -314,6 +314,10 @@ module HTTP3
         elsif !@head_sent && written == before
           # Nothing was sent, not even in part, so nobody can reference these entries.
           @connection.cancel_encoding(id) unless @stream.rejected?
+        elsif @head_sent && written == before
+          # Earlier headers were sent, so the stream cannot cancel its encoding without
+          # dropping their references; mark the write side broken so the stream resets.
+          @write_mutex.synchronize { @write_broken = true }
         end
       end
     end
