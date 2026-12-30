@@ -34,18 +34,16 @@ module HTTP3
       # knows that there is none.
       private def respond(response, message, body, &) : Nil
         code = ErrorCode::InternalError
-        Log.with_context do
-          begin
-            yield
-            # Compresses what is left, for example, if it was changed.
-            response.output.close
-          rescue error : HTTP::Server::ClientError
-            Log.debug(exception: error.cause) { error.message }
-          rescue error
-            status = status_for(error, body)
-            code = ErrorCode::RequestCancelled unless status
-            fail(response, status) if status
-          end
+        begin
+          yield
+          # Compresses what is left, for example, if it was changed.
+          response.output.close
+        rescue error : HTTP::Server::ClientError
+          Log.debug(exception: error.cause) { error.message }
+        rescue error
+          status = status_for(error, body)
+          code = ErrorCode::RequestCancelled unless status
+          fail(response, status) if status
         end
       ensure
         message.reset(code || ErrorCode::InternalError) unless response.complete?

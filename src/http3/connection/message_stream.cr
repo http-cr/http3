@@ -34,7 +34,7 @@ module HTTP3
     getter trailers : HTTP::Headers?
     getter reader : FrameReader
 
-    @priority_mutex = Sync::Mutex.new
+    @mutex = Sync::Mutex.new
     # From the headers of the request.
     @header_priority : Priority = Priority::SHARED
     # From a PRIORITY_UPDATE frame, which has precedence.
@@ -52,9 +52,7 @@ module HTTP3
     # The size of the content that was announced, and that was received.
     @expected : UInt64?
     @received = 0_u64
-    @decode_mutex = Sync::Mutex.new
     @decoding_cancelled = false
-    @write_mutex = Sync::Mutex.new
     # Tracks the byte range of the current outgoing frame, so `finish`/`close`
     # resets instead of sending FIN on a truncated frame.
     @frame_start = 0_i64
@@ -69,7 +67,7 @@ module HTTP3
 
     # How urgent the response is to the client.
     def client_priority : Priority
-      @priority_mutex.synchronize { @updated_priority || @header_priority }
+      @mutex.synchronize { @updated_priority || @header_priority }
     end
 
     # Applies the `Priority` header of the request.
@@ -88,7 +86,7 @@ module HTTP3
     end
 
     private def prioritize(&) : Nil
-      @priority_mutex.synchronize do
+      @mutex.synchronize do
         yield
         @stream.priority = (@chosen_priority || @updated_priority || @header_priority).to_quic
       end
@@ -240,7 +238,7 @@ module HTTP3
       section = @reader.payload(Int32::MAX)
       @frame = Frame::None
       result = begin
-        @decode_mutex.synchronize do
+        @mutex.synchronize do
           raise Error.new("The stream was abandoned") if @decoding_cancelled
           @connection.start_decode(id, section)
         end
@@ -297,7 +295,7 @@ module HTTP3
     end
 
     private def cancel_decoding : Nil
-      should_flush = @decode_mutex.synchronize do
+      should_flush = @mutex.synchronize do
         next false if @phase.done? || @decoding_cancelled
         @decoding_cancelled = true
         # After early data was rejected, the ID can be that of another request.
@@ -334,7 +332,7 @@ module HTTP3
         elsif @head_sent && written == before
           # Earlier headers were sent, so the stream cannot cancel its encoding without
           # dropping their references; mark the write side broken so the stream resets.
-          @write_mutex.synchronize { @write_broken = true }
+          @mutex.synchronize { @write_broken = true }
         end
       end
     end
@@ -347,7 +345,7 @@ module HTTP3
     end
 
     private def check_writable : Nil
-      @write_mutex.synchronize do
+      @mutex.synchronize do
         raise_interrupted if @write_broken || @finishing
       end
     end
@@ -369,7 +367,7 @@ module HTTP3
 
     private def write_frame_bytes(head : Bytes, tail : Bytes) : Nil
       total = head.size + tail.size
-      start = @write_mutex.synchronize do
+      start = @mutex.synchronize do
         raise_interrupted if @write_broken || @finishing
         pos = @stream.bytes_written
         @frame_start = pos
@@ -381,7 +379,7 @@ module HTTP3
         @stream.write(head) unless head.empty?
         @stream.write(tail) unless tail.empty?
       rescue error
-        @write_mutex.synchronize do
+        @mutex.synchronize do
           written = @stream.bytes_written
           if written == start
             @frame_end = start
@@ -391,7 +389,7 @@ module HTTP3
         end
         raise error
       ensure
-        @write_mutex.synchronize { @writing -= 1 }
+        @mutex.synchronize { @writing -= 1 }
       end
     end
 
@@ -406,7 +404,7 @@ module HTTP3
 
     # Ends what is sent.
     def finish : Nil
-      should_reset = @write_mutex.synchronize do
+      should_reset = @mutex.synchronize do
         @finishing = true
         if unfinished_write?
           @write_broken = true
@@ -442,7 +440,7 @@ module HTTP3
     # Releases the stream. What was written is still sent.
     def close : Nil
       stop(ErrorCode::NoError) unless @phase.done?
-      should_reset = @write_mutex.synchronize do
+      should_reset = @mutex.synchronize do
         @finishing = true
         unfinished_write?
       end

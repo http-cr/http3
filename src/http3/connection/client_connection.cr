@@ -122,6 +122,7 @@ module HTTP3
       @ready.close
       @goaway_cancel.close
       super
+      @slots.close
     end
 
     # Starts another protocol on a stream: extended CONNECT (RFC 9220). Returns when

@@ -31,6 +31,11 @@ module HTTP3
       expect_streams(@slots)
     end
 
+    private def finish : Nil
+      super
+      @slots.close
+    end
+
     private def accept_bidirectional(stream) : Nil
       id = stream.id.to_u64
       after_goaway = false
