@@ -57,7 +57,7 @@ module HTTP3
         @idle_workers.clear
         list
       end
-      workers.each { |ch| ch.send(nil) rescue nil }
+      workers.each { |channel| channel.send(nil) rescue nil }
     end
 
     private def work(task : ->) : Nil
