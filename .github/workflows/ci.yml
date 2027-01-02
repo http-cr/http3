@@ -50,7 +50,7 @@ jobs:
             threads: 3
             h3spec: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: crystal-lang/install-crystal@v1
         with:
           crystal: ${{ matrix.crystal }}
@@ -82,7 +82,7 @@ jobs:
           bin/soak 2000 1
           bin/soak 6000 ${{ matrix.threads }}
       - run: bin/benchmark
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Test against aioquic
@@ -100,7 +100,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: crystal-lang/install-crystal@v1
       - run: |
           sudo apt-get update

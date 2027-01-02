@@ -1,10 +1,9 @@
 require "../spec_helper"
 
-private def with_both(handler = handler { |context| context.response << context.request.version }, &)
-  http3 = HTTP3::Server.new(Fixtures.server_context, handler)
+private def with_both(handler = handler { |context| context.response << context.request.version }, tls = Fixtures.server_context, http3_tls = Fixtures.server_context, &)
+  http3 = HTTP3::Server.new(http3_tls, handler)
   udp = http3.bind("127.0.0.1", 0)
   server = HTTP::Server.new(handler)
-  tls = Fixtures.server_context
   # As a server with HTTP/2 would do.
   tls.alpn_protocol = "h2"
   https = server.bind_tls("127.0.0.1", 0, tls)
@@ -65,6 +64,26 @@ describe "HTTP::Server together with HTTP3::Server" do
       ssl = OpenSSL::SSL::Socket::Client.new(socket, tls, sync_close: true, hostname: "localhost")
       ssl.alpn_protocol.should eq "h2"
       ssl.close
+    end
+  end
+
+  it "can use the same TLS context for both" do
+    context = Fixtures.server_context
+    with_both(tls: context, http3_tls: context) do |_, _, ports|
+      tls = Fixtures.client_context
+      tls.alpn_protocol = "h2"
+      # In turns, as each of them could change the context for the other.
+      3.times do
+        client = new_client(ports[:http3])
+        client.get("/").body.should eq "HTTP/3"
+        HTTP::Client.get("https://127.0.0.1:#{ports[:https]}/", tls: Fixtures.client_context).body.should eq "HTTP/1.1"
+        socket = TCPSocket.new("127.0.0.1", ports[:https])
+        ssl = OpenSSL::SSL::Socket::Client.new(socket, tls, sync_close: true, hostname: "localhost")
+        ssl.alpn_protocol.should eq "h2"
+        ssl.close
+        client.get("/").body.should eq "HTTP/3"
+        client.close
+      end
     end
   end
 

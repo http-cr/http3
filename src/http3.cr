@@ -25,7 +25,7 @@ require "wait_group"
 #
 # `HTTP3::Extension` is for protocols on top of HTTP/3, like WebTransport.
 module HTTP3
-  VERSION = {{ `shards version #{__DIR__}`.chomp.stringify }}
+  VERSION = {{ read_file("#{__DIR__}/../shard.yml").lines.find(&.starts_with?("version:")).split(":")[1].strip }}
 
   # The name of the protocol in TLS (ALPN).
   ALPN = "h3"

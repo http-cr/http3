@@ -1,6 +1,7 @@
 module HTTP3
   # Tells clients of HTTP/1.1 and HTTP/2 that the server also speaks HTTP/3, by
-  # means of the `Alt-Svc` header (RFC 7838). Browsers do not try it otherwise.
+  # means of the `Alt-Svc` header (RFC 7838). Most browsers do not try it
+  # otherwise, unless an `HTTPS` record in DNS tells them.
   #
   # ```
   # handlers = [HTTP3::AltSvcHandler.new(443), HTTP::LogHandler.new] of HTTP::Handler
