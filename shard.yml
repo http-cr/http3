@@ -1,5 +1,5 @@
 name: http3
-version: 1.0.0
+version: 1.0.1
 
 description: |
   HTTP/3 server and client that work like those of the standard library.
@@ -17,4 +17,4 @@ dependencies:
     version: ~> 1.0.0
   quic:
     github: http-cr/quic
-    version: ~> 1.0.0
+    version: ~> 1.0.1
