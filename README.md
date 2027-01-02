@@ -30,8 +30,9 @@ dependencies:
 ```
 
 Requires Crystal 1.22.1 or later, Linux or macOS. `shards install` uses the system's
-OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise, which
-needs a C compiler, CMake, patch and Perl. See the
+OpenSSL 3.5 or later and ngtcp2 if there are any, and builds them otherwise. It
+needs `pkg-config` and a C compiler, and for building also curl, CMake, patch, Perl and
+make. See the
 [ngtcp2 shard](https://github.com/http-cr/ngtcp2#installation) for details.
 
 ## Usage
@@ -72,28 +73,25 @@ Hello Crystal, this is HTTP/3
 
 ### Together with HTTP/1.1
 
-Browsers use HTTP/3 only after a server told them over TCP that it is there.
-`HTTP3::AltSvcHandler` does that, and `HTTP3::Server#listener` makes an
+Most browsers begin with TCP, and use HTTP/3 once a server told them that it is there,
+or if an `HTTPS` record in DNS says so. `HTTP3::AltSvcHandler` tells them, and `HTTP3::Server#listener` makes an
 `HTTP::Server` start and stop the other server too:
 
 ```crystal
 def serve(certificate : String, key : String)
-  # One for each: HTTP/3 needs other settings than HTTPS over TCP.
-  tcp, udp = {1, 2}.map do
-    context = OpenSSL::SSL::Context::Server.new
-    context.certificate_chain = certificate
-    context.private_key = key
-    context
-  end
+  # For both: what HTTP/3 needs is only set for its own connections.
+  tls = OpenSSL::SSL::Context::Server.new
+  tls.certificate_chain = certificate
+  tls.private_key = key
 
   hello = ->(context : HTTP::Server::Context) { context.response.print "Hello" }
   handler = HTTP::Server.build_middleware([HTTP3::AltSvcHandler.new(443), HTTP::CompressHandler.new], hello)
 
-  http3 = HTTP3::Server.new(udp, handler)
+  http3 = HTTP3::Server.new(tls, handler)
   http3.bind("0.0.0.0", 443)
 
   server = HTTP::Server.new(handler)
-  server.bind_tls("0.0.0.0", 443, tcp)
+  server.bind_tls("0.0.0.0", 443, tls)
   server.bind(http3.listener)
   server.listen
 end

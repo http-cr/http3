@@ -21,8 +21,8 @@ module HTTP3
   # streamed. A handler that is slow, or waits for a slow client, does not hold up
   # others, not even those of the same connection.
   #
-  # Browsers use HTTP/3 only after a server told them over HTTP/1.1 or HTTP/2, see
-  # `AltSvcHandler`. To run both in one `HTTP::Server`, see `#listener`.
+  # Most browsers use HTTP/3 only after a server told them over HTTP/1.1 or HTTP/2, see
+  # `AltSvcHandler`, or an `HTTPS` record in DNS did. To run both in one `HTTP::Server`, see `#listener`.
   #
   # ### What is different from HTTP/1.1
   #
@@ -49,8 +49,8 @@ module HTTP3
     @deadline : Time::Instant?
     @closed = Channel(Nil).new
 
-    # *context* has the certificate. It is changed for HTTP/3, so do not use it for
-    # anything else, like HTTPS over TCP.
+    # *context* has the certificate. It can also be used for other servers, and for
+    # HTTPS over TCP. Do not change it while it is in use.
     #
     # Raises `ArgumentError` if extensions contradict each other.
     def initialize(context : OpenSSL::SSL::Context::Server, handler : HTTP::Handler | HTTP::Handler::HandlerProc, *,
