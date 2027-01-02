@@ -19,8 +19,8 @@ module HTTP3
   #
   # By default the certificate of the server has to be for the host, and issued by
   # an authority that the system trusts. To trust another one, pass a TLS context,
-  # which must not be used for anything else. To decide yourself, pass
-  # *verify_certificate*:
+  # which can have other uses too, but must not be changed while it is in use. To
+  # decide yourself, pass *verify_certificate*:
   #
   # ```
   # trusted = Bytes.new(32)
